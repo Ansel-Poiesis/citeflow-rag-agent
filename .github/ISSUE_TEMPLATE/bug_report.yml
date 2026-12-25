@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug in retrieval, claim auditing, document parsing, Zero-Trust ACL, MCP, or Web UI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem Description
+      description: Clearly describe what happened and what you expected.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Audit Engine (citeflow/audit/)
+        - Retrieval & SQLite FTS5 Cache (store_backend / retriever)
+        - Multi-Format Parsers & Document Diff
+        - Policy Packs & DriftRadar Interop
+        - FastAPI / SSE / Zero-Trust Auth
+        - Native MCP Server
+        - Web Console (citeflow/web/)
+        - CLI / Docker Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Minimal Input
+      description: Include CLI flags, API payload, or sample markdown table if applicable.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Python 3.12, Windows/Ubuntu, install profile (core / office / all)"

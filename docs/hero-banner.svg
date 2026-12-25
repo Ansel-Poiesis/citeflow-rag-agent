@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="CiteFlow v3.0 Enterprise Auditable RAG Runtime">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D2A30" />
+      <stop offset="58%" stop-color="#133D45" />
+      <stop offset="100%" stop-color="#174D53" />
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="1" />
+    </pattern>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2BB686" />
+      <stop offset="65%" stop-color="#58D1A7" />
+      <stop offset="100%" stop-color="#2BB686" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Base Container -->
+  <rect width="1200" height="340" rx="16" fill="url(#bg)" />
+  <rect width="1200" height="340" rx="16" fill="url(#grid)" />
+  <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="15.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5" />
+
+  <!-- Subtle architectural top bar -->
+  <rect x="44" y="40" width="38" height="38" rx="9" fill="#1F6D70" stroke="#62D8B0" stroke-opacity="0.45" stroke-width="1.2" />
+  <text x="63" y="65" text-anchor="middle" fill="#FFFFFF" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif" font-size="18" font-weight="800" letter-spacing="-0.5">CF</text>
+
+  <!-- Title & Tagline -->
+  <text x="96" y="67" fill="#FFFFFF" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif" font-size="30" font-weight="750" letter-spacing="0.4">CiteFlow</text>
+  <rect x="234" y="45" width="66" height="26" rx="6" fill="#1D5D56" stroke="#53D2A5" stroke-opacity="0.5" stroke-width="1" />
+  <text x="267" y="63" text-anchor="middle" fill="#9AF0CE" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">v3.0.0</text>
+
+  <text x="44" y="118" fill="#E9F5F4" font-family="'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="600">企业可审计知识决策运行时与引用复核台</text>
+  <text x="44" y="148" fill="#9AC0C5" font-family="'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="500">Cell-Level Grounding  /  Zero-Trust SQLite FTS5  /  CLARIFY  /  Version Diff</text>
+
+  <rect x="44" y="168" width="520" height="2" rx="1" fill="url(#accentLine)" />
+
+  <!-- Left Bottom 4 Metric Pills -->
+  <g transform="translate(44, 194)">
+    <rect x="0" y="0" width="136" height="96" rx="10" fill="#0B2227" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.11" />
+    <text x="16" y="28" fill="#8FB6BC" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">独立未见留出集</text>
+    <text x="16" y="60" fill="#6EE7B7" font-family="'Segoe UI', system-ui, sans-serif" font-size="25" font-weight="750">100.0%</text>
+    <text x="16" y="81" fill="#A9CCD1" font-family="ui-monospace, Consolas, monospace" font-size="12">20/20  MRR 1.000</text>
+
+    <rect x="150" y="0" width="136" height="96" rx="10" fill="#0B2227" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.11" />
+    <text x="166" y="28" fill="#8FB6BC" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">主回归三版消融</text>
+    <text x="166" y="60" fill="#FFFFFF" font-family="'Segoe UI', system-ui, sans-serif" font-size="25" font-weight="750">91.2%</text>
+    <text x="166" y="81" fill="#A9CCD1" font-family="ui-monospace, Consolas, monospace" font-size="12">52/57  +59.6 pts</text>
+
+    <rect x="300" y="0" width="136" height="96" rx="10" fill="#0B2227" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.11" />
+    <text x="316" y="28" fill="#8FB6BC" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">安全与投毒防御</text>
+    <text x="316" y="60" fill="#6EE7B7" font-family="'Segoe UI', system-ui, sans-serif" font-size="25" font-weight="750">100.0%</text>
+    <text x="316" y="81" fill="#A9CCD1" font-family="ui-monospace, Consolas, monospace" font-size="12">14/14  0 误拦截</text>
+
+    <rect x="450" y="0" width="136" height="96" rx="10" fill="#0B2227" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.11" />
+    <text x="466" y="28" fill="#8FB6BC" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">MCP 体检门禁</text>
+    <text x="466" y="60" fill="#FCD34D" font-family="'Segoe UI', system-ui, sans-serif" font-size="25" font-weight="750">100/100</text>
+    <text x="466" y="81" fill="#A9CCD1" font-family="ui-monospace, Consolas, monospace" font-size="12">6 Tools  51 Tests</text>
+  </g>
+
+  <!-- Right Side Visual Motif: Cell-Level Grounding Matrix Card -->
+  <g transform="translate(664, 38)">
+    <rect x="0" y="0" width="492" height="264" rx="12" fill="#0A2025" fill-opacity="0.88" stroke="#5BC4A8" stroke-opacity="0.28" stroke-width="1.2" />
+
+    <!-- Card Header -->
+    <text x="20" y="30" fill="#E6F4F2" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="13.5" font-weight="700">Row × Column 精确单元格核验台</text>
+    <rect x="374" y="13" width="98" height="24" rx="6" fill="#174E42" stroke="#3CC896" stroke-opacity="0.6" />
+    <text x="423" y="29" text-anchor="middle" fill="#8CF3CB" font-family="'Segoe UI', sans-serif" font-size="11.5" font-weight="700">AUDIT PASS</text>
+    <line x1="0" y1="46" x2="492" y2="46" stroke="#FFFFFF" stroke-opacity="0.09" />
+
+    <!-- Mock Audit Table -->
+    <g transform="translate(18, 60)">
+      <!-- Table Header -->
+      <rect x="0" y="0" width="456" height="30" rx="5" fill="#13363E" />
+      <text x="14" y="20" fill="#9CC2C7" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12" font-weight="600">版本形态</text>
+      <text x="150" y="20" fill="#9CC2C7" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12" font-weight="600">年度软件费</text>
+      <text x="278" y="20" fill="#9CC2C7" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12" font-weight="600">并发上限</text>
+      <text x="366" y="20" fill="#9CC2C7" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12" font-weight="600">实施费</text>
+
+      <!-- Row 1 -->
+      <rect x="0" y="34" width="456" height="34" rx="4" fill="#0F2C33" />
+      <text x="14" y="56" fill="#C9E0E3" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">标准 SaaS 版</text>
+      <text x="150" y="56" fill="#9EC0C5" font-family="ui-monospace, Consolas, monospace" font-size="12.5">24,000 元/年</text>
+      <text x="278" y="56" fill="#9EC0C5" font-family="ui-monospace, Consolas, monospace" font-size="12.5">10 QPS</text>
+      <text x="366" y="56" fill="#9EC0C5" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">免实施费</text>
+
+      <!-- Row 2 (Highlighted Target Cell) -->
+      <rect x="0" y="72" width="456" height="38" rx="4" fill="#133840" />
+      <text x="14" y="96" fill="#FFFFFF" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5" font-weight="700">企业专享版</text>
+      <rect x="138" y="75" width="124" height="32" rx="5" fill="#165343" stroke="#42D39F" stroke-width="1.8" />
+      <text x="200" y="96" text-anchor="middle" fill="#A6F8DA" font-family="ui-monospace, Consolas, monospace" font-size="13" font-weight="700">120,000 元/年</text>
+      <text x="278" y="96" fill="#D5ECEE" font-family="ui-monospace, Consolas, monospace" font-size="12.5">50 QPS</text>
+      <text x="366" y="96" fill="#D5ECEE" font-family="ui-monospace, Consolas, monospace" font-size="12.5">30,000</text>
+
+      <!-- Row 3 -->
+      <rect x="0" y="114" width="456" height="34" rx="4" fill="#0F2C33" />
+      <text x="14" y="136" fill="#C9E0E3" font-family="'PingFang SC', 'Microsoft YaHei UI', sans-serif" font-size="12.5">私有化旗舰版</text>
+      <text x="150" y="136" fill="#9EC0C5" font-family="ui-monospace, Consolas, monospace" font-size="12.5">380,000 元/年</text>
+      <text x="278" y="136" fill="#9EC0C5" font-family="ui-monospace, Consolas, monospace" font-size="12.5">200 QPS</text>
+      <text x="366" y="136" fill="#9EC0C5" font-family="ui-monospace, Consolas, monospace" font-size="12.5">80,000</text>
+    </g>
+
+    <!-- Footer telemetry strip inside card -->
+    <line x1="0" y1="220" x2="492" y2="220" stroke="#FFFFFF" stroke-opacity="0.09" />
+    <text x="20" y="247" fill="#89B6BC" font-family="ui-monospace, Consolas, monospace" font-size="11.5">cell_trace: [row=1, col=1]</text>
+    <text x="220" y="247" fill="#6EE7B7" font-family="ui-monospace, Consolas, monospace" font-size="11.5">ACL: L1/verified</text>
+    <text x="364" y="247" fill="#FCD34D" font-family="ui-monospace, Consolas, monospace" font-size="11.5">poison: blocked</text>
+  </g>
+</svg>

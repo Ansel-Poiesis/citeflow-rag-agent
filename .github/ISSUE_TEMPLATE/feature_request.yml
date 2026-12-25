@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability, adapter, policy pack format, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case & Motivation
+      description: What real enterprise workflow or reliability problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe desired API, CLI, UI, or audit behavior.
+    validations:
+      required: true
