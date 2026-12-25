@@ -19,7 +19,7 @@ from citeflow.guardrails import check_prompt_injection
 from citeflow.ingest import build_corpus_chunks, extract_live_policy_params, parse_pdf_document
 from citeflow.llm_client import LLMGenerationResult, LLMRequestOptions
 from citeflow.mcp_server import build_runtime
-from citeflow.policy_tools import execute_registered_tool
+from citeflow.policy_tools import execute_registered_tool, plan_deterministic_tool_calls
 from citeflow.server import create_app
 from citeflow.storage import SchemaVersionError, TraceStore
 
@@ -77,7 +77,7 @@ class CiteFlowV2Test(unittest.TestCase):
         pol1 = extract_live_policy_params(orig_chunks)
         out1 = execute_registered_tool(
             "calc_travel_reimbursement",
-            {"destination": "成都", "employee_level": "普通员工", "nights": 3, "travel_days": 4, "is_peak_season": False},
+            {"destination": "成都", "employee_level": "普通员工", "nights": 3, "travel_days": 4, "covered_meal_days": 0, "is_peak_season": False},
             pol1,
         )
         self.assertEqual(out1["result"]["meal_total"], 400)
@@ -89,10 +89,57 @@ class CiteFlowV2Test(unittest.TestCase):
         pol2 = extract_live_policy_params(new_chunks)
         out2 = execute_registered_tool(
             "calc_travel_reimbursement",
-            {"destination": "成都", "employee_level": "普通员工", "nights": 3, "travel_days": 4, "is_peak_season": False},
+            {"destination": "成都", "employee_level": "普通员工", "nights": 3, "travel_days": 4, "covered_meal_days": 0, "is_peak_season": False},
             pol2,
         )
         self.assertEqual(out2["result"]["meal_total"], 460)
+
+    def test_travel_only_calculates_after_both_day_counts_are_known(self) -> None:
+        policy = extract_live_policy_params(build_corpus_chunks(self.tmp_dir / "data" / "corpus"))
+        base = {"destination": "成都", "nights": 3, "is_peak_season": True}
+        for supplied, missing in (
+            ({}, ["travel_days", "covered_meal_days"]),
+            ({"travel_days": 4}, ["covered_meal_days"]),
+            ({"travel_days": 4, "covered_meal_days": None}, ["covered_meal_days"]),
+            ({"covered_meal_days": 0}, ["travel_days"]),
+            ({"covered_meal_days": 1}, ["travel_days"]),
+        ):
+            with self.subTest(supplied=supplied):
+                out = execute_registered_tool("calc_travel_reimbursement", base | supplied, policy)
+                self.assertEqual(out["status"], "clarify")
+                self.assertEqual([f["name"] for f in out["missing_fields"]], missing)
+                self.assertTrue(all(f.get("suggested") is None for f in out["missing_fields"]))
+                self.assertEqual(out["confirmed"]["hotel_total"], 1656)
+                for key, value in supplied.items():
+                    if value is not None:
+                        self.assertEqual(out["confirmed"][key], value)
+                self.assertNotIn("result", out)
+                self.assertNotIn("meal_total", out["confirmed"])
+                self.assertNotIn("grand_total", out["confirmed"])
+
+        for covered, expected in ((0, 2056), (1, 2006), (4, 1856)):
+            args = base | {"travel_days": 4, "covered_meal_days": covered}
+            out = execute_registered_tool("calc_travel_reimbursement", args, policy)
+            self.assertEqual(out["result"]["grand_total"], expected)
+        same_city = execute_registered_tool("calc_travel_reimbursement", base | {"is_same_city": True}, policy)
+        self.assertEqual(same_city["result"]["taxi_daily_cap"], 200)
+
+    def test_offline_planner_distinguishes_meal_days_from_trip_days(self) -> None:
+        for text, expected in (
+            ("出差 4 天住 3 晚", (4, None)),
+            ("出差 4 天住 3 晚，还不知道有没有统一用餐", (4, None)),
+            ("出差 4 天住 3 晚，公司没有统一用餐", (4, 0)),
+            ("出差 4 天住 3 晚（非同城，无统一会务用餐）", (4, 0)),
+            ("出差 4 天住 3 晚，统一用餐 0 天", (4, 0)),
+            ("出差 4 天住 3 晚，统一用餐天数为 0 天", (4, 0)),
+            ("出差 4 天住 3 晚，其中 1 天由公司统一安排全天用餐", (4, 1)),
+            ("出差住 3 晚，统一安排全天用餐 1 天", (None, 1)),
+            ("出差住 3 晚，1 天统一用餐", (None, 1)),
+        ):
+            with self.subTest(text=text):
+                [(name, args)] = plan_deterministic_tool_calls("普通员工8月到成都" + text)
+                self.assertEqual(name, "calc_travel_reimbursement")
+                self.assertEqual((args["travel_days"], args["covered_meal_days"]), expected)
 
     # --- 4. Controlled Tool Calling: CLARIFY, overseas rejection, edition check, >=3y & unregistered tool ---
     def test_policy_tools_clarify_and_boundaries(self) -> None:
@@ -246,6 +293,16 @@ class CiteFlowV2Test(unittest.TestCase):
         d_cl = r_cl.json()
         self.assertEqual(d_cl["decision"], "clarify")
         self.assertIsNotNone(d_cl["top_score"])
+
+        trip = {"query": "普通员工 8 月去成都出差 4 天住 3 晚，住宿和伙食能报多少？",
+                "pipeline_mode": "v3_agent_rerank"}
+        partial = client.post("/api/query", json=trip).json()
+        self.assertEqual(partial["decision"], "clarify")
+        self.assertEqual([f["name"] for f in partial["clarify_fields"]], ["covered_meal_days"])
+        for covered, amount in ((0, "2,056"), (1, "2,006")):
+            resumed = client.post("/api/query", json=trip | {"clarify_overrides": {"covered_meal_days": covered}}).json()
+            self.assertEqual(resumed["decision"], "answer")
+            self.assertIn(amount, resumed["answer"])
 
         r_cont = client.post("/api/query", json={
             "query": "普通员工 8 月份暑假旺季去成都出差住 3 晚（非同城），住宿和伙食能报多少？",

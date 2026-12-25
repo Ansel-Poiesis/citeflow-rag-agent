@@ -40,6 +40,42 @@ class RequestSecurityContext:
 
 LEVEL_RANK = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 
+# Ordered PII & credential redaction patterns for external cloud LLM egress
+_PII_REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{16,}\b", re.IGNORECASE), "[REDACTED_TOKEN]"),
+    ("api_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_API_KEY]"),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+    (
+        "id_card",
+        re.compile(r"(?<![0-9A-Za-z])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z])"),
+        "[REDACTED_ID]",
+    ),
+    (
+        "bank_card",
+        re.compile(r"(?<![0-9A-Za-z])(?:62\d{14,17}|4\d{15}|5[1-5]\d{14}|[3-9]\d{15,18})(?![0-9A-Za-z])"),
+        "[REDACTED_BANK_CARD]",
+    ),
+    (
+        "phone",
+        re.compile(r"(?<![0-9A-Za-z])(?:\+?86[\-\s]?)?1[3-9]\d(?:[\-\s]?\d{4}){2}(?![0-9A-Za-z])"),
+        "[REDACTED_PHONE]",
+    ),
+]
+
+
+def redact_pii_for_external_llm(text: str) -> tuple[str, dict[str, int]]:
+    """
+    Redact PII and secret credentials before external cloud LLM egress.
+    Returns (redacted_text, counts_by_category) containing ZERO raw PII values.
+    """
+    out = str(text or "")
+    counts: dict[str, int] = {}
+    for category, pattern, placeholder in _PII_REDACTION_RULES:
+        out, n = pattern.subn(placeholder, out)
+        if n > 0:
+            counts[category] = counts.get(category, 0) + n
+    return out, counts
+
 
 def build_poison_simulation_chunks() -> list[ChunkRecord]:
     """
@@ -142,11 +178,12 @@ def audit_and_filter_evidence(
 
         if not tenant_ok or not role_ok or lvl_rank > max_lvl:
             counts["excluded_acl_tenant"] += 1
-            # For real unauthorized docs, mask doc name; for synthetic replay, display safe redacted label
+            # ONLY unmask synthetic replay fixtures (chunk_id.startswith('sim-')); NEVER unmask real unauthorized docs!
+            is_sim_fixture = is_synthetic_replay and ch.chunk_id.startswith("sim-")
             audit_entries.append({
-                "chunk_id": ch.chunk_id if is_synthetic_replay else "[REDACTED]",
-                "doc_label": ch.doc_name if is_synthetic_replay else "无权访问文档（已隐匿）",
-                "security_level": ch.security_level,
+                "chunk_id": ch.chunk_id if is_sim_fixture else "[REDACTED]",
+                "doc_label": ch.doc_name if is_sim_fixture else "无权访问文档（已隐匿）",
+                "security_level": ch.security_level if is_sim_fixture else "[REDACTED]",
                 "trust_level": ch.trust_level,
                 "action": "excluded_acl",
                 "reason": "跨租户或越权角色/密级超限，已排除",
@@ -203,4 +240,4 @@ def audit_and_filter_evidence(
     for rk, h in enumerate(allowed_hits, 1):
         h.final_rank = rk
 
-    return allowed_hits, {"counts": counts, "entries": audit_entries}
+    return allowed_hits, {"counts": counts, "entries": audit_entries, "pii_redactions": {}}

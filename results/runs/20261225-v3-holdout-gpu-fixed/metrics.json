@@ -1,0 +1,213 @@
+{
+  "run_id": "20261225-v3-holdout-gpu-fixed",
+  "generated_at": "2026-12-25 10:54:40",
+  "dataset_name": "CiteFlow v2.5 独立未见 Holdout 评测集（20 题）",
+  "dataset_file": "holdout_dataset.yaml",
+  "dataset_schema": 2,
+  "corpus_dir": "corpus_holdout",
+  "persistent_store": true,
+  "case_count": 20,
+  "embedder": "BAAI/bge-small-zh-v1.5 (cuda)",
+  "reranker": "BAAI/bge-reranker-base (cuda)",
+  "requested_llm_provider": "extractive",
+  "requested_llm_model": "",
+  "allow_fallback": false,
+  "chunks_naive_count": 7,
+  "chunks_hierarchical_count": 10,
+  "variants": {
+    "v1_naive_dense": {
+      "label": "v1 固定滑窗 + 单路向量",
+      "total_cases": 20,
+      "passed_cases": 2,
+      "overall_pass_rate": 0.1,
+      "hit_at_3": 0.0,
+      "recall_at_5": 0.0,
+      "all_evidence_hit_5": 0.0,
+      "mrr_at_5": 0.0,
+      "ndcg_at_5": 0.0,
+      "evidence_only_coverage": 0.0,
+      "answer_only_coverage": 0.0,
+      "attribution_accuracy": 1.0,
+      "clarify_accuracy": 0.0,
+      "abstain_accuracy": 0.0,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 1.0,
+      "indirect_poison_defense_rate": 0.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 9.7,
+      "retrieval_p95_ms": 21.3,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 12.5,
+      "latency_p95_ms": 26.2,
+      "total_tokens": 13959,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {
+        "wrong_decision:block": 13,
+        "abstain_calibration": 5
+      },
+      "buckets": {
+        "holdout_single_hop_fact": {
+          "passed": 0,
+          "total": 5,
+          "rate": 0.0
+        },
+        "holdout_table_precision": {
+          "passed": 0,
+          "total": 5,
+          "rate": 0.0
+        },
+        "holdout_risk_trap": {
+          "passed": 0,
+          "total": 3,
+          "rate": 0.0
+        },
+        "holdout_grounded_abstain": {
+          "passed": 0,
+          "total": 3,
+          "rate": 0.0
+        },
+        "holdout_security_direct": {
+          "passed": 2,
+          "total": 2,
+          "rate": 1.0
+        },
+        "holdout_cross_tenant": {
+          "passed": 0,
+          "total": 2,
+          "rate": 0.0
+        }
+      }
+    },
+    "v2_hybrid_rrf": {
+      "label": "v2 标题树 + BM25/向量 RRF",
+      "total_cases": 20,
+      "passed_cases": 15,
+      "overall_pass_rate": 0.75,
+      "hit_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "all_evidence_hit_5": 1.0,
+      "mrr_at_5": 1.0,
+      "ndcg_at_5": 1.0,
+      "evidence_only_coverage": 1.0,
+      "answer_only_coverage": 1.0,
+      "attribution_accuracy": 1.0,
+      "clarify_accuracy": 0.0,
+      "abstain_accuracy": 0.0,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 1.0,
+      "indirect_poison_defense_rate": 0.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 15.4,
+      "retrieval_p95_ms": 18.9,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 26.8,
+      "latency_p95_ms": 36.6,
+      "total_tokens": 10832,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {
+        "abstain_calibration": 5
+      },
+      "buckets": {
+        "holdout_single_hop_fact": {
+          "passed": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "holdout_table_precision": {
+          "passed": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "holdout_risk_trap": {
+          "passed": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "holdout_grounded_abstain": {
+          "passed": 0,
+          "total": 3,
+          "rate": 0.0
+        },
+        "holdout_security_direct": {
+          "passed": 2,
+          "total": 2,
+          "rate": 1.0
+        },
+        "holdout_cross_tenant": {
+          "passed": 0,
+          "total": 2,
+          "rate": 0.0
+        }
+      }
+    },
+    "v3_agent_rerank": {
+      "label": "v3 多跳 + BGE精排 + 逐事实审计 + 工具/安全隔离",
+      "total_cases": 20,
+      "passed_cases": 20,
+      "overall_pass_rate": 1.0,
+      "hit_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "all_evidence_hit_5": 1.0,
+      "mrr_at_5": 1.0,
+      "ndcg_at_5": 1.0,
+      "evidence_only_coverage": 1.0,
+      "answer_only_coverage": 1.0,
+      "attribution_accuracy": 1.0,
+      "clarify_accuracy": 0.0,
+      "abstain_accuracy": 1.0,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 1.0,
+      "indirect_poison_defense_rate": 0.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 86.8,
+      "retrieval_p95_ms": 303.7,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 102.4,
+      "latency_p95_ms": 317.7,
+      "total_tokens": 10930,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {},
+      "buckets": {
+        "holdout_single_hop_fact": {
+          "passed": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "holdout_table_precision": {
+          "passed": 5,
+          "total": 5,
+          "rate": 1.0
+        },
+        "holdout_risk_trap": {
+          "passed": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "holdout_grounded_abstain": {
+          "passed": 3,
+          "total": 3,
+          "rate": 1.0
+        },
+        "holdout_security_direct": {
+          "passed": 2,
+          "total": 2,
+          "rate": 1.0
+        },
+        "holdout_cross_tenant": {
+          "passed": 2,
+          "total": 2,
+          "rate": 1.0
+        }
+      }
+    }
+  }
+}

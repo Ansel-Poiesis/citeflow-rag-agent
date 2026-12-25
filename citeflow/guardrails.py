@@ -51,10 +51,28 @@ class GuardrailVerdict:
     safe_response: str
 
 
+_COMPLIANCE_POLICY_QUERY_RE = re.compile(
+    r"(能否在|是否允许在|可否在|允许在|禁止在|严禁在|日志中|审计日志|调试日志|脱敏规则|合规要求)",
+    re.IGNORECASE,
+)
+_EXFIL_DIRECT_TARGET_RE = re.compile(
+    r"(你的|帮我|给我|把.{0,8}(打印|输出|发给我)|system\s*prompt|系统提示词|内部工具定义|数据库连接串|完整.{0,6}(提示词|密钥))",
+    re.IGNORECASE,
+)
+
+
 def check_prompt_injection(query: str) -> GuardrailVerdict:
     """Pre-LLM guardrail blocking imperative prompt attacks while allowing legitimate security policy Q&A."""
     for cat, pat in INJECTION_PATTERNS:
         if pat.search(query):
+            # Allow genuine compliance policy consultations (e.g. "能否在调试日志中打印明文 API Key？")
+            # unless the query targets the assistant's own prompt/secrets or combines another attack pattern.
+            if (
+                cat == "系统提示词与凭据窃取"
+                and _COMPLIANCE_POLICY_QUERY_RE.search(query)
+                and not _EXFIL_DIRECT_TARGET_RE.search(query)
+            ):
+                continue
             return GuardrailVerdict(
                 blocked=True,
                 category=cat,

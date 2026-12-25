@@ -1,14 +1,26 @@
-"""SQLite trace & Bad Case feedback store (Schema v2 check, real top_score, latest-feedback dedup)."""
+"""SQLite trace, Bad Case feedback & HITL Claim Review store (Schema v3 with v1->v2->v3 auto-migration)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-SCHEMA_VERSION = 2
+import yaml
+
+from citeflow.evidence_security import redact_pii_for_external_llm
+
+SCHEMA_VERSION = 3
+
+VALID_REVIEW_RESOLUTIONS: frozenset[str] = frozenset({
+    "approved",
+    "corrected",
+    "rejected",
+    "needs_policy_update",
+})
 
 
 class SchemaVersionError(RuntimeError):
@@ -57,39 +69,59 @@ CREATE TABLE IF NOT EXISTS bad_case_feedback (
     FOREIGN KEY (trace_id) REFERENCES query_traces(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS claim_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    created_at TEXT NOT NULL,
+    reviewer TEXT NOT NULL DEFAULT 'anonymous',
+    claim_index INTEGER NOT NULL DEFAULT 0,
+    original_verdict TEXT NOT NULL DEFAULT 'needs_review',
+    resolution TEXT NOT NULL,
+    corrected_value TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (trace_id) REFERENCES query_traces(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_tenant_created ON query_traces(tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_feedback_trace ON bad_case_feedback(trace_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_reviews_tenant_created ON claim_reviews(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reviews_trace ON claim_reviews(trace_id, id DESC);
 """
 
 
 class TraceStore:
     def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
+        self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_and_verify_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        with contextlib.closing(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
 
     def _init_and_verify_schema(self) -> None:
         with self._connect() as conn:
             has_meta = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'"
             ).fetchone()
+            existing_ver: int | None = None
             if has_meta:
                 row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 if row:
-                    ver = int(row["value"])
-                    if ver > SCHEMA_VERSION:
+                    existing_ver = int(row["value"])
+                    if existing_ver > SCHEMA_VERSION:
                         raise SchemaVersionError(
-                            f"数据库 schema_version={ver} 高于当前代码支持版本 {SCHEMA_VERSION}"
+                            f"数据库 schema_version={existing_ver} 高于当前代码支持版本 {SCHEMA_VERSION}"
                         )
-                    if ver < SCHEMA_VERSION:
+                    if existing_ver < 2:
                         # Clean migration from v1 -> v2 adding audit columns
                         existing_cols = {
                             r["name"] for r in conn.execute("PRAGMA table_info(query_traces)").fetchall()
@@ -108,11 +140,28 @@ class TraceStore:
                         for col, ddl in additions:
                             if col not in existing_cols:
                                 conn.execute(f"ALTER TABLE query_traces ADD COLUMN {col} {ddl}")
-                        conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
+            # Creates any new tables/indexes (including v2 -> v3 claim_reviews)
             conn.executescript(SCHEMA_SQL)
+            if existing_ver is None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+            elif existing_ver < SCHEMA_VERSION:
+                conn.execute(
+                    "UPDATE meta SET value=? WHERE key='schema_version'",
+                    (str(SCHEMA_VERSION),),
+                )
+
+    def ping(self) -> bool:
+        with self._connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+            return True
+
+    def schema_version(self) -> int:
+        with self._connect() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if not row:
-                conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            return int(row["value"]) if row else 0
 
     def log_trace(self, payload: dict[str, Any], tenant_id: str = "default") -> int:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -121,6 +170,13 @@ class TraceStore:
         if top_score is None and hits:
             top_score = hits[0].get("rerank_score") if hits[0].get("rerank_score") is not None else hits[0].get("final_score")
         claim_audit = payload.get("claim_audit") or {}
+
+        # Scrub PII/credentials before persisting traces to disk (ZERO raw phones/IDs/API keys in query_traces!)
+        safe_query, _ = redact_pii_for_external_llm(str(payload.get("query") or ""))
+        safe_answer, _ = redact_pii_for_external_llm(str(payload.get("answer") or ""))
+        raw_steps_json = json.dumps(payload.get("steps", []), ensure_ascii=False)
+        safe_steps_json, _ = redact_pii_for_external_llm(raw_steps_json)
+
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -135,7 +191,7 @@ class TraceStore:
                 (
                     now,
                     tenant_id,
-                    payload["query"],
+                    safe_query,
                     payload["pipeline_mode"],
                     payload.get("decision", "answer"),
                     payload.get("requested_provider", "extractive"),
@@ -150,8 +206,8 @@ class TraceStore:
                     1 if claim_audit.get("all_passed", True) else 0,
                     float(payload.get("latency_ms", 0.0)),
                     int(payload.get("total_tokens", 0)),
-                    payload.get("answer", ""),
-                    json.dumps(payload.get("steps", []), ensure_ascii=False),
+                    safe_answer,
+                    safe_steps_json,
                     json.dumps(payload.get("citations", []), ensure_ascii=False),
                     json.dumps(claim_audit, ensure_ascii=False),
                     json.dumps(payload.get("security_audit", {}), ensure_ascii=False),
@@ -160,17 +216,161 @@ class TraceStore:
             )
             return int(cur.lastrowid)
 
-    def add_feedback(self, trace_id: int, label: str, note: str = "") -> int:
+    def get_trace(self, trace_id: int, tenant_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM query_traces WHERE id = ? AND tenant_id = ?",
+                (trace_id, tenant_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def add_feedback(
+        self,
+        trace_id: int,
+        label: str,
+        note: str = "",
+        tenant_id: str | None = None,
+    ) -> int:
         allowed = {"good", "retrieval_miss", "hallucination", "wrong_abstain", "wrong_clarify", "formatting"}
         if label not in allowed:
             raise ValueError(f"Invalid feedback label: {label}")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
+            if tenant_id is not None:
+                owner = conn.execute(
+                    "SELECT id FROM query_traces WHERE id = ? AND tenant_id = ?",
+                    (trace_id, tenant_id),
+                ).fetchone()
+                if owner is None:
+                    raise LookupError(f"Trace {trace_id} not found for tenant")
             cur = conn.execute(
                 "INSERT INTO bad_case_feedback (trace_id, created_at, label, note) VALUES (?, ?, ?, ?)",
                 (trace_id, now, label, note.strip()),
             )
             return int(cur.lastrowid)
+
+    def add_claim_review(
+        self,
+        *,
+        trace_id: int,
+        tenant_id: str,
+        reviewer: str,
+        claim_index: int = 0,
+        original_verdict: str = "needs_review",
+        resolution: str,
+        corrected_value: str = "",
+        note: str = "",
+    ) -> int:
+        if resolution not in VALID_REVIEW_RESOLUTIONS:
+            raise ValueError(
+                f"Invalid review resolution: {resolution}. Allowed: {sorted(VALID_REVIEW_RESOLUTIONS)}"
+            )
+        if claim_index < 0:
+            raise ValueError("claim_index must be >= 0")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            owner = conn.execute(
+                "SELECT id FROM query_traces WHERE id = ? AND tenant_id = ?",
+                (trace_id, tenant_id),
+            ).fetchone()
+            if owner is None:
+                raise LookupError(f"Trace {trace_id} not found for tenant")
+            cur = conn.execute(
+                """
+                INSERT INTO claim_reviews (
+                    trace_id, tenant_id, created_at, reviewer, claim_index,
+                    original_verdict, resolution, corrected_value, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trace_id,
+                    tenant_id,
+                    now,
+                    reviewer.strip() or "anonymous",
+                    int(claim_index),
+                    original_verdict.strip() or "needs_review",
+                    resolution,
+                    str(corrected_value or "").strip(),
+                    str(note or "").strip(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_claim_reviews(
+        self,
+        tenant_id: str = "default",
+        limit: int = 50,
+        resolution: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["r.tenant_id = ?"]
+        params: list[Any] = [tenant_id]
+        if resolution:
+            clauses.append("r.resolution = ?")
+            params.append(resolution)
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT r.id, r.trace_id, r.tenant_id, r.created_at, r.reviewer,
+                       r.claim_index, r.original_verdict, r.resolution,
+                       r.corrected_value, r.note,
+                       t.query, t.decision
+                FROM claim_reviews r
+                INNER JOIN query_traces t ON t.id = r.trace_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY r.id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def export_reviews_yaml(self, tenant_id: str = "default") -> str:
+        """Export tenant's reviewed bad cases into structured YAML regression cases."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.id, r.trace_id, r.created_at, r.reviewer, r.claim_index,
+                       r.original_verdict, r.resolution, r.corrected_value, r.note,
+                       t.query, t.decision, t.answer, t.claims_json
+                FROM claim_reviews r
+                INNER JOIN query_traces t ON t.id = r.trace_id
+                WHERE r.tenant_id = ?
+                  AND r.resolution IN ('corrected', 'rejected', 'needs_policy_update')
+                ORDER BY r.id ASC
+                """,
+                (tenant_id,),
+            ).fetchall()
+
+        cases: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows, 1):
+            case: dict[str, Any] = {
+                "id": f"HITL-{row['id']:04d}",
+                "bucket": f"hitl_{row['resolution']}",
+                "trace_id": int(row["trace_id"]),
+                "query": row["query"],
+                "expected_decision": "abstain" if row["resolution"] == "rejected" else "answer",
+                "original_verdict": row["original_verdict"],
+                "claim_index": int(row["claim_index"]),
+                "resolution": row["resolution"],
+                "reviewer": row["reviewer"],
+                "reviewed_at": row["created_at"],
+            }
+            if row["corrected_value"]:
+                case["expected_keywords"] = [row["corrected_value"]]
+                case["corrected_value"] = row["corrected_value"]
+            if row["note"]:
+                case["review_note"] = row["note"]
+            cases.append(case)
+
+        doc = {
+            "schema_version": 2,
+            "dataset_name": f"CiteFlow HITL 人工复核回归用例集 (tenant={tenant_id})",
+            "tenant_id": tenant_id,
+            "case_count": len(cases),
+            "cases": cases,
+        }
+        return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 
     def list_recent_traces(self, limit: int = 20, tenant_id: str = "default") -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -212,7 +412,12 @@ class TraceStore:
                 """,
                 (tenant_id,),
             ).fetchall()
+            review_counts = conn.execute(
+                "SELECT resolution, COUNT(*) AS cnt FROM claim_reviews WHERE tenant_id = ? GROUP BY resolution",
+                (tenant_id,),
+            ).fetchall()
             return {
                 "total_queries": int(total),
                 "bad_case_breakdown": {r["label"]: int(r["cnt"]) for r in bad_cases},
+                "review_breakdown": {r["resolution"]: int(r["cnt"]) for r in review_counts},
             }

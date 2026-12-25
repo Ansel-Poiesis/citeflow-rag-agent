@@ -1,0 +1,22 @@
+schema_version: 1
+description: "Zero-leakage question-side domain concept expansions (NEVER include answer numbers, prices, durations, or verdicts)."
+
+expansions:
+  - trigger: "扩容"
+    expansion: "版本形态 默认并发 QPS 配额 专属 QPS 弹性扩容 计费单价"
+  - trigger: "可用性"
+    expansion: "月度服务可用性承诺 SLA 未达标抵扣赔付规则"
+  - trigger: "退费"
+    expansion: "客户退费与增购规则 转人工触发条件 报销与财务审批权限"
+  - trigger: "全量中断"
+    expansion: "售后工单优先级 P1 故障 首次响应 恢复目标 容器自愈 MTTR"
+  - trigger: "签约"
+    expansion: "续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"
+  - trigger: "审计日志"
+    expansion: "版本能力矩阵 审计日志留存周期 软件订阅与私有化授权报价"
+  - trigger: "明文手机号"
+    expansion: "数据密级分类 外部公有云大模型调用边界 通用知识库禁入"
+  - trigger: "住宿"
+    expansion: "城市分级与差旅住宿报销上限 酒店限额 旺季浮动条款"
+  - trigger: "伙食"
+    expansion: "差旅交通与餐饮津贴 伙食补助定额 统一安排会务用餐"

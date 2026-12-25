@@ -1,0 +1,17 @@
+{
+  "run_id": "20261225-v3-holdout-gpu-fixed",
+  "generated_at": "2026-12-25 10:54:40",
+  "dataset_name": "CiteFlow v2.5 独立未见 Holdout 评测集（20 题）",
+  "dataset_file": "holdout_dataset.yaml",
+  "dataset_schema": 2,
+  "corpus_dir": "corpus_holdout",
+  "persistent_store": true,
+  "case_count": 20,
+  "embedder": "BAAI/bge-small-zh-v1.5 (cuda)",
+  "reranker": "BAAI/bge-reranker-base (cuda)",
+  "requested_llm_provider": "extractive",
+  "requested_llm_model": "",
+  "allow_fallback": false,
+  "chunks_naive_count": 7,
+  "chunks_hierarchical_count": 10
+}

@@ -1,0 +1,34 @@
+services:
+  citeflow-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: citeflow-api
+    restart: unless-stopped
+    ports:
+      - "${CITEFLOW_PORT:-8790}:8790"
+    environment:
+      CITEFLOW_HOST: "0.0.0.0"
+      CITEFLOW_PORT: "8790"
+      CITEFLOW_AUTH_MODE: "${CITEFLOW_AUTH_MODE:-required}"
+      CITEFLOW_JWT_SECRET: "${CITEFLOW_JWT_SECRET:?Set a >=16-byte CITEFLOW_JWT_SECRET in .env before starting}"
+      CITEFLOW_JWT_KID: "${CITEFLOW_JWT_KID:-k1}"
+      CITEFLOW_JWT_ISSUER: "${CITEFLOW_JWT_ISSUER:-citeflow-auth}"
+      CITEFLOW_JWT_AUDIENCE: "${CITEFLOW_JWT_AUDIENCE:-citeflow-api}"
+      CITEFLOW_USE_PERSISTENT_STORE: "${CITEFLOW_USE_PERSISTENT_STORE:-1}"
+      CITEFLOW_USE_LEXICAL_STUB: "${CITEFLOW_USE_LEXICAL_STUB:-0}"
+      CITEFLOW_LLM_PROVIDER: "${CITEFLOW_LLM_PROVIDER:-extractive}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    volumes:
+      - citeflow_runtime:/app/.runtime
+      - ./data:/app/data:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  citeflow_runtime:

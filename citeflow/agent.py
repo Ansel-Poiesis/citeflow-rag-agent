@@ -1,17 +1,22 @@
-"""CiteFlow v2.0 Decision Agent: Clean Query Decomp -> Evidence Security -> Tool Calling/CLARIFY -> Claim Audit."""
+"""CiteFlow v3.0 Decision Agent: Clean Query Decomp -> Evidence Security -> Tool Calling/CLARIFY -> Claim & Invariant Audit."""
 
 from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable
+
+import yaml
 
 from citeflow.claim_audit import audit_citations_strict, audit_claims_and_derivations
 from citeflow.evidence_security import (
+    LEVEL_RANK,
     RequestSecurityContext,
     audit_and_filter_evidence,
     build_poison_simulation_chunks,
+    redact_pii_for_external_llm,
 )
 from citeflow.guardrails import check_prompt_injection, should_abstain_from_evidence
 from citeflow.llm_client import DualTrackLLMClient, LLMRequestOptions
@@ -19,10 +24,60 @@ from citeflow.policy_tools import execute_registered_tool, plan_deterministic_to
 from citeflow.retriever import HybridRetriever, RetrievedHit
 from citeflow.storage import TraceStore
 
+_DEFAULT_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
+    ("扩容", "版本形态 默认并发 QPS 配额 专属 QPS 弹性扩容 计费单价"),
+    ("可用性", "月度服务可用性承诺 SLA 未达标抵扣赔付规则"),
+    ("退费", "客户退费与增购规则 转人工触发条件 报销与财务审批权限"),
+    ("全量中断", "售后工单优先级 P1 故障 首次响应 恢复目标 容器自愈 MTTR"),
+    ("签约", "续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"),
+    ("审计日志", "版本能力矩阵 审计日志留存周期 软件订阅与私有化授权报价"),
+    ("明文手机号", "数据密级分类 外部公有云大模型调用边界 通用知识库禁入"),
+    ("住宿", "城市分级与差旅住宿报销上限 酒店限额 旺季浮动条款"),
+    ("伙食", "差旅交通与餐饮津贴 伙食补助定额 统一安排会务用餐"),
+]
 
-def decompose_query_clean(query: str) -> list[str]:
+_DOC_CODE_RE = re.compile(r"\bDOC-[A-Z0-9-]+\b", re.IGNORECASE)
+
+
+def load_domain_synonyms(path: Path | str | None = None) -> list[tuple[str, str]]:
+    """Load question-side domain concept expansions from YAML (with safe built-in fallback)."""
+    cfg_path = (
+        Path(path)
+        if path is not None
+        else Path(__file__).resolve().parent.parent / "data" / "domain_synonyms.yaml"
+    )
+    if not cfg_path.exists():
+        return list(_DEFAULT_CONCEPT_EXPANSIONS)
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        items = raw.get("expansions") or []
+        out: list[tuple[str, str]] = []
+        for it in items:
+            if isinstance(it, dict):
+                trig = str(it.get("trigger") or "").strip()
+                exp = str(it.get("expansion") or "").strip()
+                if trig and exp:
+                    out.append((trig, exp))
+        return out or list(_DEFAULT_CONCEPT_EXPANSIONS)
+    except Exception:
+        return list(_DEFAULT_CONCEPT_EXPANSIONS)
+
+
+def route_query_mode(query: str, subqueries: list[str]) -> str:
+    """Classify retrieval routing mode for observability ('exact_code_lookup' | 'multi_hop_decomposition' | 'direct_hybrid_lookup')."""
+    if _DOC_CODE_RE.search(str(query or "")) and len(subqueries) <= 1:
+        return "exact_code_lookup"
+    if len(subqueries) > 1:
+        return "multi_hop_decomposition"
+    return "direct_hybrid_lookup"
+
+
+def decompose_query_clean(
+    query: str,
+    synonyms_path: Path | str | None = None,
+) -> list[str]:
     """
-    Zero-leakage structural query decomposition.
+    Zero-leakage structural query decomposition backed by data/domain_synonyms.yaml.
     STRICT INVARIANT: Never injects answer prices, quotas, percentages, or policy conclusions!
     Only splits compound questions and adds pure domain concept synonyms (question-side terms only).
     """
@@ -36,18 +91,7 @@ def decompose_query_clean(query: str) -> list[str]:
             if p not in subqueries:
                 subqueries.append(p)
 
-    # Pure concept-level expansions (ZERO target numbers, prices, durations, or policy verdicts!)
-    concept_expansions: list[tuple[str, str]] = [
-        ("扩容", "版本形态 默认并发 QPS 配额 专属 QPS 弹性扩容 计费单价"),
-        ("可用性", "月度服务可用性承诺 SLA 未达标抵扣赔付规则"),
-        ("退费", "客户退费与增购规则 转人工触发条件 报销与财务审批权限"),
-        ("全量中断", "售后工单优先级 P1 故障 首次响应 恢复目标 容器自愈 MTTR"),
-        ("签约", "续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"),
-        ("审计日志", "版本能力矩阵 审计日志留存周期 软件订阅与私有化授权报价"),
-        ("明文手机号", "数据密级分类 外部公有云大模型调用边界 通用知识库禁入"),
-        ("伙食", "差旅交通与餐饮津贴 伙食补助定额 统一安排会务用餐"),
-    ]
-    for trigger, concept_q in concept_expansions:
+    for trigger, concept_q in load_domain_synonyms(synonyms_path):
         if trigger in q and concept_q not in subqueries:
             subqueries.append(concept_q)
 
@@ -124,12 +168,14 @@ class CiteFlowAgent:
     def __init__(
         self,
         retriever_naive: HybridRetriever,
-        retriever_hierarchical: HybridRetriever,
+        retriever_hierarchical: Any,
         live_policy: dict[str, Any],
         llm_client: DualTrackLLMClient,
         trace_store: TraceStore | None = None,
         abstain_threshold: float = 0.55,
         fallback_threshold: float = 0.35,
+        version_verifier: Callable[[str, str, str, frozenset[str], str], str] | None = None,
+        policy_registry: Any | None = None,
     ) -> None:
         self.retriever_naive = retriever_naive
         self.retriever_hierarchical = retriever_hierarchical
@@ -138,6 +184,8 @@ class CiteFlowAgent:
         self.trace_store = trace_store
         self.abstain_threshold = abstain_threshold
         self.fallback_threshold = fallback_threshold
+        self.version_verifier = version_verifier
+        self.policy_registry = policy_registry
 
     def run(
         self,
@@ -150,6 +198,7 @@ class CiteFlowAgent:
         simulate_poison: bool = False,
         persist_trace: bool = True,
         on_step: Callable[[dict[str, Any]], None] | None = None,
+        version_verifier: Callable[[str, str, str, frozenset[str], str], str] | None = None,
     ) -> AgentRunResult:
         t0 = time.perf_counter()
         opts = llm_options or LLMRequestOptions(provider="extractive")
@@ -186,8 +235,8 @@ class CiteFlowAgent:
                     citations=[],
                     citation_precision=1.0,
                     attribution_accuracy=1.0,
-                    claim_audit={"claims": [], "derivations": [], "passed_count": 0, "total_count": 0, "all_passed": True, "failed_items": []},
-                    security_audit={"counts": {"total_candidates": 0, "allowed": 0, "quarantined_injection": 0, "excluded_acl_tenant": 0, "blocked_external_egress": 0}, "entries": []},
+                    claim_audit={"claims": [], "derivations": [], "passed_count": 0, "total_count": 0, "all_passed": True, "failed_items": [], "review_items": [], "verdict": "pass"},
+                    security_audit={"counts": {"total_candidates": 0, "allowed": 0, "quarantined_injection": 0, "excluded_acl_tenant": 0, "blocked_external_egress": 0}, "entries": [], "pii_redactions": {}},
                     clarify_fields=[],
                     hits=[],
                     steps=steps,
@@ -208,16 +257,17 @@ class CiteFlowAgent:
                 return res
             _emit("guardrail_pass", "输入安全校验通过", {"tenant_id": sec.tenant_id, "roles": sorted(sec.roles)})
 
-        # Stage 2: Clean zero-leakage query decomposition
+        # Stage 2: Clean zero-leakage query decomposition + auto query router
         subqueries = decompose_query_clean(query) if pipeline_mode == "v3_agent_rerank" else [query]
+        route_mode = route_query_mode(query, subqueries)
         if pipeline_mode == "v3_agent_rerank":
-            _emit("query_rewrite", "无答案泄漏多跳意图拆解", {"subqueries": subqueries})
+            _emit("query_rewrite", "无答案泄漏多跳意图拆解与自动路由", {"route": route_mode, "subqueries": subqueries})
 
-        # Stage 3: Retrieval (with optional isolated poison-simulation overlay for live security demo)
+        # Stage 3: Retrieval (STRICT ACL & security-level pre-filtering ALWAYS enforced on REAL corpus!)
         t_ret_0 = time.perf_counter()
         active_hier = self.retriever_hierarchical
-        if simulate_poison:
-            active_hier = self.retriever_hierarchical.with_extra_chunks(build_poison_simulation_chunks())
+        max_lvl_rank = LEVEL_RANK.get(sec.max_security_level, 2)
+        allowed_lvls = {lvl for lvl, rk in LEVEL_RANK.items() if rk <= max_lvl_rank}
 
         if pipeline_mode == "v1_naive_dense":
             raw_hits, ret_meta = self.retriever_naive.search(
@@ -226,6 +276,8 @@ class CiteFlowAgent:
                 top_k=top_k,
                 tenant_id=sec.tenant_id,
                 user_roles=set(sec.roles),
+                allowed_levels=allowed_lvls,
+                enforce_acl=True,
             )
             _emit("retrieval", "v1 固定滑窗 + 单路向量召回", ret_meta)
         elif pipeline_mode == "v2_hybrid_rrf":
@@ -235,7 +287,8 @@ class CiteFlowAgent:
                 top_k=top_k,
                 tenant_id=sec.tenant_id,
                 user_roles=set(sec.roles),
-                enforce_acl=not simulate_poison,
+                allowed_levels=allowed_lvls,
+                enforce_acl=True,
             )
             _emit("retrieval", "v2 标题树切分 + BM25/向量 RRF 融合", ret_meta)
         else:
@@ -250,7 +303,8 @@ class CiteFlowAgent:
                     top_k=max(top_k, quota_per_hop + 2),
                     tenant_id=sec.tenant_id,
                     user_roles=set(sec.roles),
-                    enforce_acl=not simulate_poison,
+                    allowed_levels=allowed_lvls,
+                    enforce_acl=True,
                 )
                 hop_logs.append({"hop": hop_idx, "subquery": sq, "hits": len(h_list), "latency_ms": h_meta["latency_ms"]})
                 # Guarantee minimum quota per subquery before competitive merging
@@ -272,7 +326,7 @@ class CiteFlowAgent:
                     h.rerank_score = round(blended, 4)
                     h.final_score = h.rerank_score
 
-            raw_hits = sorted(merged_hits, key=lambda x: x.final_score, reverse=True)[: (top_k + 3 if simulate_poison else top_k)]
+            raw_hits = sorted(merged_hits, key=lambda x: x.final_score, reverse=True)[:top_k]
             for rk, h in enumerate(raw_hits, 1):
                 h.final_rank = rk
 
@@ -280,11 +334,32 @@ class CiteFlowAgent:
                 "retrieval",
                 "v3 多跳公平配额召回 + BGE 精排 + 父子块回溯",
                 {
+                    "route": route_mode,
                     "hops": hop_logs,
                     "embedder": active_hier.models.active_embedder_label,
                     "reranker": active_hier.models.active_reranker_label,
                 },
             )
+
+        # Inject ONLY the 3 synthetic replay fixtures separately into Stage 4 (NEVER disable ACL on real corpus!)
+        if simulate_poison:
+            sim_hits = [
+                RetrievedHit(
+                    chunk=sim_ch,
+                    final_rank=len(raw_hits) + idx,
+                    final_score=0.99,
+                    dense_score=0.95,
+                    dense_rank=None,
+                    bm25_score=0.0,
+                    bm25_rank=None,
+                    rrf_score=0.0,
+                    rerank_score=0.99,
+                    context_text=sim_ch.parent_content,
+                    source_subquery=query,
+                )
+                for idx, sim_ch in enumerate(build_poison_simulation_chunks(), 1)
+            ]
+            raw_hits = list(raw_hits) + sim_hits
 
         # Stage 4: Evidence-Level Security & Indirect Prompt Injection Quarantine
         hits, sec_audit = audit_and_filter_evidence(raw_hits, sec, is_synthetic_replay=simulate_poison)
@@ -324,7 +399,7 @@ class CiteFlowAgent:
                     citations=[],
                     citation_precision=1.0,
                     attribution_accuracy=1.0,
-                    claim_audit={"claims": [], "derivations": [], "passed_count": 0, "total_count": 0, "all_passed": True, "failed_items": []},
+                    claim_audit={"claims": [], "derivations": [], "passed_count": 0, "total_count": 0, "all_passed": True, "failed_items": [], "review_items": [], "verdict": "pass"},
                     security_audit=sec_audit,
                     clarify_fields=[],
                     hits=[h.to_dict() for h in hits],
@@ -361,10 +436,29 @@ class CiteFlowAgent:
                     [{"tool": t["tool"], "status": t["status"]} for t in precomputed_tools],
                 )
 
+        # Stage 6.5: PII Redaction Gateway before external cloud LLM egress (counts only, ZERO raw PII logged!)
+        llm_query = query
+        llm_hits = hits
+        if sec.external_llm_enabled:
+            pii_totals: dict[str, int] = {}
+            llm_query, q_counts = redact_pii_for_external_llm(query)
+            for k, v in q_counts.items():
+                pii_totals[k] = pii_totals.get(k, 0) + v
+            redacted_hits: list[RetrievedHit] = []
+            for h in hits:
+                r_ctx, c_counts = redact_pii_for_external_llm(h.context_text)
+                for k, v in c_counts.items():
+                    pii_totals[k] = pii_totals.get(k, 0) + v
+                redacted_hits.append(replace(h, context_text=r_ctx))
+            llm_hits = redacted_hits
+            sec_audit["pii_redactions"] = pii_totals
+            if pii_totals:
+                _emit("pii_redaction", "外部大模型出站 PII 脱敏网关", {"redacted_counts": pii_totals})
+
         # Stage 7: Dual-Track Generation (Live Native Tool Calling OR Offline Extractive)
         gen = self.llm_client.generate(
-            query=query,
-            hits=hits,
+            query=llm_query,
+            hits=llm_hits,
             live_policy=self.live_policy,
             opts=opts,
             precomputed_tool_outputs=precomputed_tools,
@@ -377,18 +471,90 @@ class CiteFlowAgent:
                 [{"tool": t["tool"], "status": t["status"], "args": t.get("arguments")} for t in gen.tool_outputs],
             )
 
-        # Stage 8: Strict Citation & Claim-Level Evidence Audit (NO empty-citation bypass, NO masked attribution errors!)
-        cit_audit = audit_citations_strict(gen.citations, hits)
+        # Stage 8: Strict Citation & Claim-Level Evidence Audit (+ optional DriftRadar Invariant cross-check)
+        cit_audit = audit_citations_strict(gen.citations, llm_hits)
         claim_audit = audit_claims_and_derivations(gen.claims, gen.derivations, hits)
+        if self.policy_registry is not None and gen.claims:
+            inv_audit = self.policy_registry.audit_claims_against_invariants(gen.claims)
+            claim_audit["invariant_audit"] = inv_audit
+            if not inv_audit["passed"]:
+                for v in inv_audit["violations"]:
+                    claim_audit["failed_items"].append({
+                        "subject": v["concept_label"],
+                        "predicate": v["concept_key"],
+                        "value": v["claimed_value"],
+                        "status": "fail",
+                        "failure_code": "invariant_violation",
+                        "detail": v["detail"],
+                    })
+                claim_audit["all_passed"] = False
+                claim_audit["verdict"] = "block"
 
         final_decision = gen.decision
         final_answer = gen.answer
         abstain_reason = ""
 
+        # Stage 8.5: Pre-Response ACL & content_hash Re-Verification (prevents returning mid-request revoked/stale evidence)
+        active_verifier = version_verifier if version_verifier is not None else self.version_verifier
+        if active_verifier is not None and final_decision in ("answer", "clarify") and hits:
+            for h in hits:
+                ver_status = active_verifier(
+                    h.chunk.chunk_id,
+                    h.chunk.content_hash,
+                    sec.tenant_id,
+                    sec.roles,
+                    sec.max_security_level,
+                )
+                if ver_status in ("not_found", "version_conflict"):
+                    sec_audit["version_conflict"] = {
+                        "status": ver_status,
+                        "chunk_id": h.chunk.chunk_id,
+                    }
+                    conflict_reason = (
+                        f"证据块 {h.chunk.chunk_id} 在请求处理期间发生版本冲突或权限撤销（{ver_status}），已阻断返回"
+                    )
+                    _emit("version_conflict_block", "响应前证据版本与权限复验阻断", {"status": ver_status, "chunk_id": h.chunk.chunk_id})
+                    latency = round((time.perf_counter() - t0) * 1000, 1)
+                    res = AgentRunResult(
+                        query=query,
+                        pipeline_mode=pipeline_mode,
+                        decision="block",
+                        answer="【证据版本/权限冲突 · 请求已阻断】相关知识文档在本次处理期间已变更或被撤销访问权限，请重新发起查询以获取最新授权依据。",
+                        abstained=False,
+                        blocked=True,
+                        abstain_reason=conflict_reason,
+                        citations=[],
+                        citation_precision=1.0,
+                        attribution_accuracy=1.0,
+                        claim_audit={"claims": [], "derivations": [], "passed_count": 0, "total_count": 0, "all_passed": True, "failed_items": [], "review_items": [], "verdict": "pass"},
+                        security_audit=sec_audit,
+                        clarify_fields=[],
+                        hits=[],
+                        steps=steps,
+                        tool_outputs=[],
+                        requested_provider=gen.requested_provider,
+                        actual_provider=gen.actual_provider,
+                        llm_provider=gen.actual_provider,
+                        fallback_used=gen.fallback_used,
+                        schema_error=gen.schema_error,
+                        top_score=top_score,
+                        retrieval_ms=retrieval_ms,
+                        llm_ms=gen.llm_latency_ms,
+                        latency_ms=latency,
+                        total_tokens=gen.total_tokens,
+                        api_calls=gen.api_calls,
+                    )
+                    if persist_trace and self.trace_store:
+                        res.trace_id = self.trace_store.log_trace(res.to_dict(), tenant_id=sec.tenant_id)
+                    return res
+
         if final_decision == "abstain":
             abstain_reason = "模型依据引证契约判定证据不足"
         elif final_decision == "clarify":
-            abstain_reason = "缺少完成业务核算所需的用户前提参数，触发追问（CLARIFY）"
+            if any(t.get("status") == "invalid_args" for t in gen.tool_outputs):
+                abstain_reason = "工具输入参数存在矛盾或越界，需用户核实并修正（CLARIFY）"
+            else:
+                abstain_reason = "缺少完成业务核算所需的用户前提参数，触发追问（CLARIFY）"
         elif pipeline_mode == "v3_agent_rerank":
             # Fix P0-4: Empty citations MUST NOT silently pass as grounded!
             if not cit_audit["has_verified_citation"] and not gen.tool_outputs:
@@ -419,6 +585,8 @@ class CiteFlowAgent:
                 "quote_match_rate": cit_audit["quote_match_rate"],
                 "attribution_accuracy": cit_audit["attribution_accuracy"],
                 "claims_passed": f"{claim_audit['passed_count']}/{claim_audit['total_count']}",
+                "claim_verdict": claim_audit.get("verdict", "pass"),
+                "review_count": len(claim_audit.get("review_items") or []),
                 "total_tokens": gen.total_tokens,
             },
         )

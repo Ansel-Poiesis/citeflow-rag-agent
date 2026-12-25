@@ -1,4 +1,4 @@
-"""Centralized runtime configuration for CiteFlow v2.0 (dual-track local GPU + cloud/Ollama LLM)."""
+"""Centralized runtime configuration for CiteFlow v3.0 (dual-track local GPU + cloud/Ollama LLM)."""
 
 from __future__ import annotations
 

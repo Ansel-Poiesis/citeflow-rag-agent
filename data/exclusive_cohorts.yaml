@@ -1,0 +1,17 @@
+# CiteFlow 互斥实体组配置（支持动态与表格首列自动推导合并）
+# 同一组内的实体彼此互斥：声明主体为组内 A，若证据实际归属同组 B，则直接触发 subject_mismatch。
+schema_version: 1
+
+cohorts:
+  - name: "云枢版本形态"
+    entities: ["标准saas版", "企业专享版", "私有化旗舰版"]
+  - name: "差旅城市分级"
+    entities: ["一类城市", "二类城市", "三类城市"]
+  - name: "私有化硬件档位"
+    entities: ["轻量单卡版", "标准双卡版", "高可用集群版"]
+  - name: "数据安全密级"
+    entities: ["l1", "l2", "l3", "l4"]
+  - name: "售后工单分级"
+    entities: ["p0", "p1", "p2", "p3", "p4"]
+  - name: "供应商分级"
+    entities: ["a级战略供应商", "b级合格供应商", "c级试用供应商"]

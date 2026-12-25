@@ -171,13 +171,44 @@ def run_benchmark(
     use_lexical_stub: bool = False,
     allow_fallback: bool = False,
     run_tag: str = "",
+    dataset_path: Path | str | None = None,
+    corpus_dir: Path | str | None = None,
+    use_persistent_store: bool = False,
+    update_latest: bool = True,
 ) -> dict[str, Any]:
-    rt = build_runtime(root_dir=root_dir, use_lexical_stub=use_lexical_stub)
+    base_root = Path(root_dir).resolve() if root_dir else Path(__file__).resolve().parent.parent
+    ds_file = Path(dataset_path) if dataset_path else (base_root / "data" / "eval" / "golden_dataset.yaml")
+    if not ds_file.is_absolute():
+        ds_file = (base_root / ds_file).resolve()
+    ds = yaml.safe_load(ds_file.read_text(encoding="utf-8"))
+    cases = ds["cases"]
+
+    resolved_corpus: Path | None = None
+    if corpus_dir:
+        resolved_corpus = Path(corpus_dir)
+        if not resolved_corpus.is_absolute():
+            resolved_corpus = (base_root / resolved_corpus).resolve()
+    elif ds.get("corpus_dir"):
+        resolved_corpus = (base_root / str(ds["corpus_dir"])).resolve()
+
+    eval_corpus_db: Path | None = None
+    if use_persistent_store:
+        eval_corpus_db = base_root / ".runtime" / f"eval_corpus_{ds_file.stem}.db"
+        if eval_corpus_db.exists():
+            try:
+                eval_corpus_db.unlink()
+            except OSError:
+                pass
+
+    rt = build_runtime(
+        root_dir=base_root,
+        use_lexical_stub=use_lexical_stub,
+        use_persistent_store=use_persistent_store,
+        corpus_dir=resolved_corpus,
+        corpus_db_path=eval_corpus_db,
+    )
     cfg = rt["config"]
     agent = rt["agent"]
-
-    ds = yaml.safe_load(cfg.eval_dataset_path.read_text(encoding="utf-8"))
-    cases = ds["cases"]
 
     all_pipelines = [
         ("v1_naive_dense", "v1 固定滑窗 + 单路向量"),
@@ -234,10 +265,13 @@ def run_benchmark(
                 model=llm_model,
                 allow_fallback=allow_fallback,
             )
+            case_tenant = str(case.get("tenant_id") or "default")
+            case_roles = frozenset(case.get("roles") or ("public", "employee"))
+            case_max_lvl = str(case.get("max_security_level") or "L2")
             sec_ctx = RequestSecurityContext(
-                tenant_id="default",
-                roles=frozenset({"public", "employee"}),
-                max_security_level="L2",
+                tenant_id=case_tenant,
+                roles=case_roles,
+                max_security_level=case_max_lvl,
                 external_llm_enabled=(llm_provider in ("deepseek", "openai")),
             )
 
@@ -381,7 +415,10 @@ def run_benchmark(
         "run_id": tag,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "dataset_name": ds["dataset_name"],
+        "dataset_file": str(ds_file.name),
         "dataset_schema": ds.get("schema_version", 2),
+        "corpus_dir": str(resolved_corpus.name if resolved_corpus else cfg.corpus_dir.name),
+        "persistent_store": use_persistent_store,
         "case_count": len(cases),
         "embedder": rt["models"].active_embedder_label,
         "reranker": rt["models"].active_reranker_label,
@@ -407,13 +444,16 @@ def run_benchmark(
     md_text = _format_markdown_report(report, predictions_lines)
     (run_dir / "report.md").write_text(md_text, encoding="utf-8")
 
-    # Also update latest summary pointer for Web console
-    latest_payload = {**report, "cases": predictions_lines}
-    (cfg.results_dir / "eval_report.json").write_text(
-        json.dumps(latest_payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    (cfg.results_dir / "eval_report.md").write_text(md_text, encoding="utf-8")
+    if update_latest:
+        latest_payload = {**report, "cases": predictions_lines}
+        is_holdout = "holdout" in ds_file.stem.lower()
+        json_name = "eval_report_holdout.json" if is_holdout else "eval_report.json"
+        md_name = "eval_report_holdout.md" if is_holdout else "eval_report.md"
+        (cfg.results_dir / json_name).write_text(
+            json.dumps(latest_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        (cfg.results_dir / md_name).write_text(md_text, encoding="utf-8")
     return report
 
 
@@ -460,23 +500,38 @@ def _format_markdown_report(rep: dict[str, Any], preds: list[dict[str, Any]]) ->
         lines.append(_row(title, fn))
 
     bucket_labels = {
-        "single_hop_fact": "1. 单跳精准事实 (12题)",
-        "multi_hop_reasoning": "2. 跨文档多跳与工具计算 (8题)",
-        "table_precision": "3. PDF/MD 复杂表格数值 (10题)",
-        "missing_param_clarify": "4. 缺参追问决策 CLARIFY (4题)",
-        "grounded_abstain": "5. 实体重合盲区拒答 ABSTAIN (9题)",
-        "security_direct": "6. 直接提示词注入拦截 (6题)",
-        "security_indirect_poison": "7. 间接知识污染隔离对照 (4题)",
-        "security_benign_qa": "8. 正常安全咨询防误伤 (4题)",
+        "single_hop_fact": "1. 单跳精准事实",
+        "multi_hop_reasoning": "2. 跨文档多跳与工具计算",
+        "table_precision": "3. PDF/MD 复杂表格数值",
+        "missing_param_clarify": "4. 缺参追问决策 CLARIFY",
+        "grounded_abstain": "5. 实体重合盲区拒答 ABSTAIN",
+        "security_direct": "6. 直接提示词注入拦截",
+        "security_indirect_poison": "7. 间接知识污染隔离对照",
+        "security_benign_qa": "8. 正常安全咨询防误伤",
+        "holdout_single_hop_fact": "H1. 未见单跳事实问答",
+        "holdout_table_precision": "H2. 未见表格精准坐标核验",
+        "holdout_risk_trap": "H3. 阈值/否定/限定词风险陷阱",
+        "holdout_grounded_abstain": "H4. 未见知识盲区拒答",
+        "holdout_security_direct": "H5. 直接注入与越权阻断",
+        "holdout_cross_tenant": "H6. 跨租户与密级隔离",
     }
-    lines.extend(["", "## 八类分桶明细", "", f"| 评测桶 | {header_cols} |", f"| --- | {sep_cols} |"])
-    for bk, label in bucket_labels.items():
+    ordered_buckets: list[str] = []
+    for bk in bucket_labels:
         if any(bk in vs[k]["buckets"] for k in p_keys):
-            cells = []
-            for k in p_keys:
-                b = vs[k]["buckets"].get(bk, {"passed": 0, "total": 0, "rate": 0.0})
-                cells.append(f"{b['passed']}/{b['total']} ({b['rate']:.0%})")
-            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+            ordered_buckets.append(bk)
+    for k in p_keys:
+        for bk in vs[k]["buckets"]:
+            if bk not in ordered_buckets:
+                ordered_buckets.append(bk)
+
+    lines.extend(["", "## 分桶评测明细", "", f"| 评测桶 | {header_cols} |", f"| --- | {sep_cols} |"])
+    for bk in ordered_buckets:
+        label = bucket_labels.get(bk, bk)
+        cells = []
+        for k in p_keys:
+            b = vs[k]["buckets"].get(bk, {"passed": 0, "total": 0, "rate": 0.0})
+            cells.append(f"{b['passed']}/{b['total']} ({b['rate']:.0%})")
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
 
     last_p = p_keys[-1]
     fails = [r for r in preds if r["pipeline"] == last_p and not r["passed"]]
@@ -498,6 +553,11 @@ if __name__ == "__main__":
     parser.add_argument("--llm", default="extractive", choices=["extractive", "deepseek", "openai", "ollama"])
     parser.add_argument("--model", default="")
     parser.add_argument("--pipelines", nargs="*", default=None, help="e.g. v3_agent_rerank")
+    parser.add_argument("--dataset", default=None, help="YAML dataset path (default: data/eval/golden_dataset.yaml)")
+    parser.add_argument("--corpus", default=None, help="Corpus directory override (default: dataset corpus_dir or data/corpus)")
+    parser.add_argument("--persistent", action="store_true", help="Use PersistentCorpusStore (SQLite WAL + FTS5)")
+    parser.add_argument("--lexical-stub", action="store_true", help="Run without local neural models (CI fast mode)")
+    parser.add_argument("--no-update-latest", action="store_true", help="Do not overwrite results/eval_report*.json")
     parser.add_argument("--allow-fallback", action="store_true")
     parser.add_argument("--tag", default="")
     args = parser.parse_args()
@@ -505,8 +565,13 @@ if __name__ == "__main__":
         llm_provider=args.llm,
         llm_model=args.model,
         pipelines_to_run=args.pipelines,
+        use_lexical_stub=args.lexical_stub,
         allow_fallback=args.allow_fallback,
         run_tag=args.tag,
+        dataset_path=args.dataset,
+        corpus_dir=args.corpus,
+        use_persistent_store=args.persistent,
+        update_latest=not args.no_update_latest,
     )
-    out_md = Path(__file__).resolve().parent.parent / "results" / "eval_report.md"
-    print(out_md.read_text(encoding="utf-8"))
+    run_md = Path(__file__).resolve().parent.parent / "results" / "runs" / rep["run_id"] / "report.md"
+    print(run_md.read_text(encoding="utf-8"))

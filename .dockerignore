@@ -1,0 +1,14 @@
+.git
+.github
+.runtime
+__pycache__
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+tests
+docs
+results
+run_demo.cmd

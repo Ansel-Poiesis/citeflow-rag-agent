@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -77,6 +78,7 @@ class HybridRetriever:
         self.chunks = list(chunks)
         self.models = models
         self.rrf_k = rrf_k
+        self._lock = threading.RLock()
         self._doc_vectors = models.encode_documents([c.content for c in self.chunks])
         self._doc_tokens = [tokenize_zh_en(c.content) for c in self.chunks]
         self._bm25_cache: dict[tuple[int, ...], BM25Okapi] = {}
@@ -92,19 +94,50 @@ class HybridRetriever:
             self._bm25_cache[key] = bm
         return bm
 
+    def upsert_document_chunks(self, tenant_id: str, doc_name: str, new_chunks: list[ChunkRecord]) -> None:
+        """Hot-replace all chunks for (tenant_id, doc_name) in memory and refresh dense/BM25 indices."""
+        with self._lock:
+            kept = [c for c in self.chunks if not (c.tenant_id == tenant_id and c.doc_name == doc_name)]
+            self.chunks = kept + list(new_chunks)
+            self._doc_vectors = (
+                self.models.encode_documents([c.content for c in self.chunks])
+                if self.chunks
+                else np.zeros((0, 1), dtype=np.float32)
+            )
+            self._doc_tokens = [tokenize_zh_en(c.content) for c in self.chunks]
+            self._bm25_cache.clear()
+
+    def remove_document(self, tenant_id: str, doc_name: str) -> bool:
+        """Remove all chunks belonging to (tenant_id, doc_name) from the in-memory index."""
+        with self._lock:
+            before = len(self.chunks)
+            self.chunks = [c for c in self.chunks if not (c.tenant_id == tenant_id and c.doc_name == doc_name)]
+            if len(self.chunks) == before:
+                return False
+            self._doc_vectors = (
+                self.models.encode_documents([c.content for c in self.chunks])
+                if self.chunks
+                else np.zeros((0, 1), dtype=np.float32)
+            )
+            self._doc_tokens = [tokenize_zh_en(c.content) for c in self.chunks]
+            self._bm25_cache.clear()
+            return True
+
     def with_extra_chunks(self, extra_chunks: list[ChunkRecord]) -> "HybridRetriever":
         """Create an isolated temporary retriever overlay (used for knowledge-poisoning comparison replays)."""
         if not extra_chunks:
             return self
-        clone = object.__new__(HybridRetriever)
-        clone.chunks = self.chunks + list(extra_chunks)
-        clone.models = self.models
-        clone.rrf_k = self.rrf_k
-        extra_vecs = self.models.encode_documents([c.content for c in extra_chunks])
-        clone._doc_vectors = np.vstack([self._doc_vectors, extra_vecs]) if len(self.chunks) else extra_vecs
-        clone._doc_tokens = self._doc_tokens + [tokenize_zh_en(c.content) for c in extra_chunks]
-        clone._bm25_cache = {}
-        return clone
+        with self._lock:
+            clone = object.__new__(HybridRetriever)
+            clone._lock = threading.RLock()
+            clone.chunks = self.chunks + list(extra_chunks)
+            clone.models = self.models
+            clone.rrf_k = self.rrf_k
+            extra_vecs = self.models.encode_documents([c.content for c in extra_chunks])
+            clone._doc_vectors = np.vstack([self._doc_vectors, extra_vecs]) if len(self.chunks) else extra_vecs
+            clone._doc_tokens = self._doc_tokens + [tokenize_zh_en(c.content) for c in extra_chunks]
+            clone._bm25_cache = {}
+            return clone
 
     def search(
         self,
@@ -123,22 +156,27 @@ class HybridRetriever:
           - v3_hybrid_rerank: Hybrid RRF -> Cross-Encoder Rerank -> Parent-Child context expansion
         """
         t0 = time.perf_counter()
-        if enforce_acl:
-            eligible_indices = [
-                i for i, c in enumerate(self.chunks)
-                if c.tenant_id == tenant_id
-                and (allowed_levels is None or c.security_level in allowed_levels)
-                and (user_roles is None or bool(user_roles.intersection(c.acl_roles)))
-            ]
-        else:
-            eligible_indices = list(range(len(self.chunks)))
+        with self._lock:
+            chunks_snap = list(self.chunks)
+            vectors_snap = self._doc_vectors
+            if enforce_acl:
+                eligible_indices = [
+                    i for i, c in enumerate(chunks_snap)
+                    if c.tenant_id == tenant_id
+                    and (allowed_levels is None or c.security_level in allowed_levels)
+                    and (user_roles is None or bool(user_roles.intersection(c.acl_roles)))
+                ]
+            else:
+                eligible_indices = list(range(len(chunks_snap)))
 
-        if not eligible_indices:
-            return [], {"latency_ms": 0.0, "mode": mode, "candidate_count": 0, "authorized_pool": 0}
+            if not eligible_indices:
+                return [], {"latency_ms": 0.0, "mode": mode, "candidate_count": 0, "authorized_pool": 0}
+
+            sub_vecs = vectors_snap[eligible_indices]
+            bm25 = self._bm25_for_indices(eligible_indices) if mode != "v1_dense_only" else None
 
         q_vec = self.models.encode_queries([query])[0]
         # Compute cosine strictly over authorized subset
-        sub_vecs = self._doc_vectors[eligible_indices]
         sub_dense = np.dot(sub_vecs, q_vec)
         dense_by_idx = {eligible_indices[pos]: float(sub_dense[pos]) for pos in range(len(eligible_indices))}
         dense_order = sorted(eligible_indices, key=lambda i: dense_by_idx[i], reverse=True)
@@ -148,7 +186,7 @@ class HybridRetriever:
             selected = dense_order[:top_k]
             hits = [
                 RetrievedHit(
-                    chunk=self.chunks[idx],
+                    chunk=chunks_snap[idx],
                     final_rank=rk,
                     final_score=dense_by_idx[idx],
                     dense_score=dense_by_idx[idx],
@@ -157,7 +195,7 @@ class HybridRetriever:
                     bm25_rank=None,
                     rrf_score=0.0,
                     rerank_score=None,
-                    context_text=self.chunks[idx].content,
+                    context_text=chunks_snap[idx].content,
                     source_subquery=query,
                 )
                 for rk, idx in enumerate(selected, 1)
@@ -172,7 +210,7 @@ class HybridRetriever:
             }
 
         # Compute BM25 strictly on the authorized subset
-        bm25 = self._bm25_for_indices(eligible_indices)
+        assert bm25 is not None
         sub_bm25 = bm25.get_scores(tokenize_zh_en(query))
         bm25_by_idx = {eligible_indices[pos]: float(sub_bm25[pos]) for pos in range(len(eligible_indices))}
         bm25_order = sorted(eligible_indices, key=lambda i: bm25_by_idx[i], reverse=True)
@@ -201,7 +239,7 @@ class HybridRetriever:
             selected = rrf_order[:top_k]
             hits = [
                 RetrievedHit(
-                    chunk=self.chunks[idx],
+                    chunk=chunks_snap[idx],
                     final_rank=rk,
                     final_score=rrf_scores[idx],
                     dense_score=dense_by_idx[idx],
@@ -210,7 +248,7 @@ class HybridRetriever:
                     bm25_rank=bm25_rank_map[idx],
                     rrf_score=rrf_scores[idx],
                     rerank_score=None,
-                    context_text=self.chunks[idx].content,
+                    context_text=chunks_snap[idx].content,
                     source_subquery=query,
                 )
                 for rk, idx in enumerate(selected, 1)
@@ -225,13 +263,13 @@ class HybridRetriever:
             }
 
         rerank_cands = rrf_order[: min(len(rrf_order), max(top_k * 3, 14))]
-        rr_scores = self.models.rerank(query, [self.chunks[idx].content for idx in rerank_cands])
+        rr_scores = self.models.rerank(query, [chunks_snap[idx].content for idx in rerank_cands])
         scored_pairs = sorted(zip(rerank_cands, rr_scores), key=lambda x: x[1], reverse=True)
 
         hits: list[RetrievedHit] = []
         seen_parents: set[str] = set()
         for idx, rr_sc in scored_pairs:
-            ch = self.chunks[idx]
+            ch = chunks_snap[idx]
             if ch.parent_id in seen_parents and len(scored_pairs) > top_k:
                 continue
             seen_parents.add(ch.parent_id)

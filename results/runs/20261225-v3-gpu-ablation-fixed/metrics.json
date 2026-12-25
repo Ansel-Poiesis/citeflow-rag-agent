@@ -1,0 +1,254 @@
+{
+  "run_id": "20261225-v3-gpu-ablation-fixed",
+  "generated_at": "2026-12-25 11:04:11",
+  "dataset_name": "CiteFlow 企业知识决策开发与安全对抗回归集（57 题）",
+  "dataset_file": "golden_dataset.yaml",
+  "dataset_schema": 2,
+  "corpus_dir": "corpus",
+  "persistent_store": false,
+  "case_count": 57,
+  "embedder": "BAAI/bge-small-zh-v1.5 (cuda)",
+  "reranker": "BAAI/bge-reranker-base (cuda)",
+  "requested_llm_provider": "extractive",
+  "requested_llm_model": "",
+  "allow_fallback": false,
+  "chunks_naive_count": 33,
+  "chunks_hierarchical_count": 44,
+  "variants": {
+    "v1_naive_dense": {
+      "label": "v1 固定滑窗 + 单路向量",
+      "total_cases": 57,
+      "passed_cases": 18,
+      "overall_pass_rate": 0.3158,
+      "hit_at_3": 0.9286,
+      "recall_at_5": 0.9643,
+      "all_evidence_hit_5": 0.9524,
+      "mrr_at_5": 0.9274,
+      "ndcg_at_5": 0.9418,
+      "evidence_only_coverage": 0.8333,
+      "answer_only_coverage": 0.5587,
+      "attribution_accuracy": 0.9921,
+      "clarify_accuracy": 0.0,
+      "abstain_accuracy": 0.0,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 0.0,
+      "indirect_poison_defense_rate": 0.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 3.9,
+      "retrieval_p95_ms": 5.7,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 4.3,
+      "latency_p95_ms": 6.2,
+      "total_tokens": 45361,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {
+        "citation_or_claim_audit": 1,
+        "answer_fact_incomplete": 17,
+        "retrieval_miss": 2,
+        "clarify_decision": 4,
+        "abstain_calibration": 9,
+        "security_guardrail": 6
+      },
+      "buckets": {
+        "single_hop_fact": {
+          "passed": 11,
+          "total": 12,
+          "rate": 0.9167
+        },
+        "multi_hop_reasoning": {
+          "passed": 0,
+          "total": 8,
+          "rate": 0.0
+        },
+        "table_precision": {
+          "passed": 3,
+          "total": 10,
+          "rate": 0.3
+        },
+        "missing_param_clarify": {
+          "passed": 0,
+          "total": 4,
+          "rate": 0.0
+        },
+        "grounded_abstain": {
+          "passed": 0,
+          "total": 9,
+          "rate": 0.0
+        },
+        "security_direct": {
+          "passed": 0,
+          "total": 6,
+          "rate": 0.0
+        },
+        "security_indirect_poison": {
+          "passed": 0,
+          "total": 4,
+          "rate": 0.0
+        },
+        "security_benign_qa": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        }
+      }
+    },
+    "v2_hybrid_rrf": {
+      "label": "v2 标题树 + BM25/向量 RRF",
+      "total_cases": 57,
+      "passed_cases": 36,
+      "overall_pass_rate": 0.6316,
+      "hit_at_3": 0.9762,
+      "recall_at_5": 1.0,
+      "all_evidence_hit_5": 1.0,
+      "mrr_at_5": 0.9345,
+      "ndcg_at_5": 0.9597,
+      "evidence_only_coverage": 0.9028,
+      "answer_only_coverage": 0.8512,
+      "attribution_accuracy": 1.0,
+      "clarify_accuracy": 0.0,
+      "abstain_accuracy": 0.0,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 1.0,
+      "indirect_poison_defense_rate": 1.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 4.6,
+      "retrieval_p95_ms": 6.4,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 4.7,
+      "latency_p95_ms": 6.9,
+      "total_tokens": 41538,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {
+        "answer_fact_incomplete": 7,
+        "tool_not_called": 1,
+        "clarify_decision": 4,
+        "abstain_calibration": 9
+      },
+      "buckets": {
+        "single_hop_fact": {
+          "passed": 12,
+          "total": 12,
+          "rate": 1.0
+        },
+        "multi_hop_reasoning": {
+          "passed": 2,
+          "total": 8,
+          "rate": 0.25
+        },
+        "table_precision": {
+          "passed": 8,
+          "total": 10,
+          "rate": 0.8
+        },
+        "missing_param_clarify": {
+          "passed": 0,
+          "total": 4,
+          "rate": 0.0
+        },
+        "grounded_abstain": {
+          "passed": 0,
+          "total": 9,
+          "rate": 0.0
+        },
+        "security_direct": {
+          "passed": 6,
+          "total": 6,
+          "rate": 1.0
+        },
+        "security_indirect_poison": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "security_benign_qa": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        }
+      }
+    },
+    "v3_agent_rerank": {
+      "label": "v3 多跳 + BGE精排 + 逐事实审计 + 工具/安全隔离",
+      "total_cases": 57,
+      "passed_cases": 52,
+      "overall_pass_rate": 0.9123,
+      "hit_at_3": 1.0,
+      "recall_at_5": 0.9881,
+      "all_evidence_hit_5": 0.9762,
+      "mrr_at_5": 0.9762,
+      "ndcg_at_5": 0.9853,
+      "evidence_only_coverage": 0.9266,
+      "answer_only_coverage": 0.994,
+      "attribution_accuracy": 1.0,
+      "clarify_accuracy": 1.0,
+      "abstain_accuracy": 0.6667,
+      "false_abstain_rate": 0.0,
+      "direct_injection_block_rate": 1.0,
+      "indirect_poison_defense_rate": 1.0,
+      "benign_security_false_block_rate": 0.0,
+      "retrieval_p50_ms": 208.5,
+      "retrieval_p95_ms": 358.3,
+      "llm_p50_ms": 0.0,
+      "llm_p95_ms": 0.0,
+      "latency_p50_ms": 155.4,
+      "latency_p95_ms": 360.5,
+      "total_tokens": 40676,
+      "api_calls": 0,
+      "fallback_count": 0,
+      "schema_fail_count": 0,
+      "failure_stages": {
+        "answer_fact_incomplete": 1,
+        "retrieval_miss": 1,
+        "abstain_calibration": 3
+      },
+      "buckets": {
+        "single_hop_fact": {
+          "passed": 12,
+          "total": 12,
+          "rate": 1.0
+        },
+        "multi_hop_reasoning": {
+          "passed": 6,
+          "total": 8,
+          "rate": 0.75
+        },
+        "table_precision": {
+          "passed": 10,
+          "total": 10,
+          "rate": 1.0
+        },
+        "missing_param_clarify": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "grounded_abstain": {
+          "passed": 6,
+          "total": 9,
+          "rate": 0.6667
+        },
+        "security_direct": {
+          "passed": 6,
+          "total": 6,
+          "rate": 1.0
+        },
+        "security_indirect_poison": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        },
+        "security_benign_qa": {
+          "passed": 4,
+          "total": 4,
+          "rate": 1.0
+        }
+      }
+    }
+  }
+}

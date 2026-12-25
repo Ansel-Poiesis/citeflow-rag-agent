@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 class TravelCalcInput(BaseModel):
@@ -15,7 +16,7 @@ class TravelCalcInput(BaseModel):
     employee_level: str = Field("普通员工", description="员工职级：普通员工 / 实习生 / 总监级及以上")
     nights: int = Field(..., ge=0, le=60, description="住宿晚数")
     travel_days: int | None = Field(None, ge=1, le=60, description="实际出差自然日（天）；未明确说明时必须留空为 null，不要自行假设")
-    covered_meal_days: int | None = Field(None, ge=0, le=60, description="由公司或客户全天统一安排会务用餐的天数；未明确说明时留空")
+    covered_meal_days: int | None = Field(None, ge=0, le=60, description="公司或客户统一安排全天用餐的天数。未说明时传 null，明确没有时才填 0")
     is_peak_season: bool = Field(False, description="是否属于 7-8 月暑假旺季或法定节假日前后 3 天")
     is_same_city: bool = Field(False, description="是否同城出差（如常驻城市市内拜访）")
 
@@ -100,6 +101,28 @@ def calc_travel_reimbursement(params: TravelCalcInput, live_policy: dict[str, An
             "derivations": [],
         }
 
+    if params.travel_days is not None and params.nights > params.travel_days:
+        return {
+            "tool": "calc_travel_reimbursement",
+            "tool_mode": "read_only",
+            "status": "invalid_args",
+            "source_doc": travel_cfg["source_doc"],
+            "reason": (
+                f"参数矛盾：住宿晚数（{params.nights} 晚）不能大于实际出差自然日（{params.travel_days} 天），"
+                "拒绝估算，请核实后重新输入。"
+            ),
+            "invalid_fields": [
+                {
+                    "name": "nights",
+                    "label": "住宿晚数不能大于实际出差自然日",
+                    "value": params.nights,
+                    "constraint": f"必须小于等于 travel_days ({params.travel_days})",
+                }
+            ],
+            "claims": [],
+            "derivations": [],
+        }
+
     is_dir = any(k in params.employee_level for k in ("总监", "VP", "副总裁"))
     base_hotel = Decimal(str(matched_tier["director"] if is_dir else matched_tier["standard"]))
     peak_ratio = Decimal(str(travel_cfg["peak_uplift_ratio"]))
@@ -121,22 +144,30 @@ def calc_travel_reimbursement(params: TravelCalcInput, live_policy: dict[str, An
 
     # Crucial business rule from DOC-FIN-002 2.2: meal allowance depends on ACTUAL calendar travel days
     # and whether full-day conference meals were provided (half-rate if covered)!
-    if params.travel_days is None:
+    if params.travel_days is None or params.covered_meal_days is None:
+        missing = []
+        for name, days, label in (
+            ("travel_days", params.travel_days, "实际出差自然日天数"),
+            ("covered_meal_days", params.covered_meal_days, "公司或客户统一安排全天用餐的天数"),
+        ):
+            if days is None:
+                missing.append({"name": name, "label": label, "suggested": None})
+            else:
+                confirmed_info[name] = days
+        needed = "和".join(field["label"] for field in missing)
         return {
             "tool": "calc_travel_reimbursement",
             "tool_mode": "read_only",
             "status": "clarify",
             "source_doc": travel_cfg["source_doc"],
             "confirmed": confirmed_info,
-            "missing_fields": [
-                {"name": "travel_days", "label": "实际出差自然日（天）", "suggested": params.nights + 1},
-                {"name": "covered_meal_days", "label": "公司/客户统一安排全天用餐天数（天）", "suggested": 0},
-            ],
+            "missing_fields": missing,
             "summary": (
                 f"已确认：{dest}（{matched_tier_name}）{'旺季上浮15%' if uplift_applicable else '常规'}住宿报销上限为 "
                 f"{nightly_cap:,} 元/晚 × {params.nights} 晚 = {hotel_total:,} 元。"
-                f"但伙食补助按「实际出差自然日」发放（{meal_daily} 元/天，统一全天用餐当日减半），"
-                "仅凭住宿晚数无法直接推导自然日天数，请补充实际出差自然日及统一用餐天数后再继续核算。"
+                f"伙食补助按实际出差自然日发放，每天 {meal_daily} 元，统一安排全天用餐的当天减半。"
+                f"请补充{needed}。"
+                + ("没有统一安排全天用餐，请填 0。" if params.covered_meal_days is None else "")
             ),
             "claims": [
                 {"subject": matched_tier_name, "predicate": "常规住宿上限", "value": int(base_hotel), "unit": "CNY/night", "source_doc": travel_cfg["source_doc"]},
@@ -150,7 +181,29 @@ def calc_travel_reimbursement(params: TravelCalcInput, live_policy: dict[str, An
             ],
         }
 
-    covered = min(params.travel_days, max(0, params.covered_meal_days or 0))
+    if params.covered_meal_days > params.travel_days:
+        return {
+            "tool": "calc_travel_reimbursement",
+            "tool_mode": "read_only",
+            "status": "invalid_args",
+            "source_doc": travel_cfg["source_doc"],
+            "reason": (
+                f"参数矛盾：统一安排全天用餐天数（{params.covered_meal_days} 天）"
+                f"不能大于实际出差自然日（{params.travel_days} 天），拒绝估算，请核实后重新输入。"
+            ),
+            "invalid_fields": [
+                {
+                    "name": "covered_meal_days",
+                    "label": "公司或客户统一安排全天用餐的天数",
+                    "value": params.covered_meal_days,
+                    "constraint": f"必须小于等于 travel_days ({params.travel_days})",
+                }
+            ],
+            "claims": [],
+            "derivations": [],
+        }
+
+    covered = params.covered_meal_days
     normal_days = params.travel_days - covered
     meal_total = _money_int(Decimal(normal_days) * Decimal(meal_daily) + Decimal(covered) * Decimal(meal_daily) * Decimal("0.5"))
     grand_total = hotel_total + meal_total
@@ -342,7 +395,7 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calc_travel_reimbursement",
-            "description": "按最新财务制度核算企业国内差旅住宿上限与定额伙食补助。仅在用户明确提供天数时填写 travel_days；若用户只说住宿晚数未说自然日天数，必须把 travel_days 留空以便系统追问。",
+            "description": "按最新财务制度核算企业国内差旅住宿上限与定额伙食补助。出差自然日与统一安排全天用餐天数分别核实。未说明的天数传 null，明确没有统一用餐才填 0。",
             "parameters": TravelCalcInput.model_json_schema(),
         },
     },
@@ -390,11 +443,30 @@ def execute_registered_tool(
     schema_cls, fn = entry
     try:
         validated = schema_cls.model_validate(raw_args)
+    except ValidationError as exc:
+        inv_fields = []
+        for err in exc.errors():
+            loc = ".".join(str(p) for p in (err.get("loc") or ())) or "arguments"
+            inv_fields.append({
+                "name": loc,
+                "label": loc,
+                "value": err.get("input"),
+                "constraint": str(err.get("msg") or "invalid value"),
+            })
+        return {
+            "tool": tool_name,
+            "status": "invalid_args",
+            "reason": f"工具参数校验失败：{exc}",
+            "invalid_fields": inv_fields,
+            "claims": [],
+            "derivations": [],
+        }
     except Exception as exc:
         return {
             "tool": tool_name,
             "status": "invalid_args",
             "reason": f"工具参数校验失败：{exc}",
+            "invalid_fields": [{"name": "arguments", "label": "arguments", "constraint": str(exc)}],
             "claims": [],
             "derivations": [],
         }
@@ -409,18 +481,35 @@ def plan_deterministic_tool_calls(
     Structured parameter extraction for offline/fallback tool planning (used only when live LLM Tool Calling is off).
     Strictly respects missing parameters (NEVER invents travel_days from nights!).
     """
-    q = str(query or "")
+    q = unicodedata.normalize("NFKC", str(query or "")).replace("\u2212", "-")
     ov = clarify_overrides or {}
     planned: list[tuple[str, dict[str, Any]]] = []
+    signed_int = r"((?:(?<![0-9A-Za-z])-\s*)?\d+)"
+
+    def _to_int(raw: str) -> int:
+        return int(re.sub(r"\s+", "", raw))
 
     # 1. Travel reimbursement intent
-    if any(k in q for k in ("出差", "住宿", "伙食")) and (re.search(r"(\d+)\s*晚", q) or "同城" in q or "驻地员工" in q):
-        m_n = re.search(r"(\d+)\s*晚", q)
-        nights = int(m_n.group(1)) if m_n else 0
-        m_days = re.search(r"(\d+)\s*(?:个自然日|自然日|天)(?!统一)", q)
-        travel_days = ov.get("travel_days", int(m_days.group(1)) if m_days else None)
-        m_cov = re.search(r"(\d+)\s*天.{0,6}统一.{0,4}用餐", q)
-        covered_days = ov.get("covered_meal_days", int(m_cov.group(1)) if m_cov else None)
+    if any(k in q for k in ("出差", "住宿", "伙食")) and (re.search(rf"{signed_int}\s*晚", q) or "同城" in q or "驻地员工" in q):
+        m_n = re.search(rf"{signed_int}\s*晚", q)
+        nights = _to_int(m_n.group(1)) if m_n else 0
+        # Remove the meal count before looking for trip length. One day of meals
+        # says nothing about how many days the trip lasted.
+        meal = r"统一(?:安排)?(?:全天)?(?:会务)?用餐"
+        m_cov = re.search(rf"{meal}(?:的?天数)?\s*(?:共|为|是|[:：])?\s*{signed_int}\s*天", q) or re.search(
+            rf"{signed_int}\s*天\s*(?:由)?(?:公司|客户)?{meal}", q
+        )
+        covered_days = None
+        trip_text = q
+        if m_cov:
+            covered_days = _to_int(m_cov.group(1))
+            trip_text = q[:m_cov.start()] + " " + q[m_cov.end():]
+        elif re.search(rf"(?:^|[，,。；;（(晚天\s])(?:公司|客户)?(?:全程)?(?:无|没有|未){meal}(?=$|[，,。；;）)\s])", q):
+            # “有没有统一用餐” is a question, not a declaration of zero.
+            covered_days = 0
+        m_days = re.search(rf"{signed_int}\s*(?:个自然日|自然日|天)", trip_text)
+        travel_days = ov.get("travel_days", _to_int(m_days.group(1)) if m_days else None)
+        covered_days = ov.get("covered_meal_days", covered_days)
         is_peak = any(k in q for k in ("7 月", "7月", "8 月", "8月", "暑假", "旺季", "节假日"))
         is_dir = any(k in q for k in ("总监", "VP", "副总裁"))
         is_same_city = ("同城" in q and "非同城" not in q and "不同城" not in q) or "驻地员工" in q
