@@ -117,15 +117,19 @@ def create_mcp_server(
     rt = build_runtime(root_dir, use_lexical_stub=stub, use_persistent_store=persist)
 
     @mcp.tool()
-    def list_kb_documents(tenant_id: str = "default") -> str:
-        """列出指定租户在企业知识库中的已入库文档清单、版本号、密级与切块摘要。"""
+    def list_kb_documents(tenant_id: str = "default", limit: int = 50) -> str:
+        """列出指定租户在企业知识库中的已入库文档清单、版本号、密级与切块摘要（支持 limit 截断防上下文膨胀）。"""
+        cap = min(max(1, int(limit)), 200)
         if rt["corpus_store"] is not None:
             docs = rt["corpus_store"].list_documents(tenant_id=tenant_id)
+            sliced = docs[:cap]
             return json.dumps(
                 {
                     "backend": "sqlite_fts5_persistent",
                     "tenant_id": tenant_id,
                     "document_count": len(docs),
+                    "returned_count": len(sliced),
+                    "truncated": len(docs) > len(sliced),
                     "documents": [
                         {
                             "doc_id": d["doc_id"],
@@ -135,7 +139,7 @@ def create_mcp_server(
                             "version": d["version"],
                             "updated_at": d["updated_at"],
                         }
-                        for d in docs
+                        for d in sliced
                     ],
                 },
                 ensure_ascii=False,
@@ -153,8 +157,18 @@ def create_mcp_server(
             item["chunks"] += 1
             if ch.is_table:
                 item["table_chunks"] += 1
+        doc_items = list(by_doc.items())
+        sliced_docs = dict(doc_items[:cap])
         return json.dumps(
-            {"backend": "in_memory", "tenant_id": tenant_id, "documents": by_doc, "total_chunks": len(rt["chunks_hier"])},
+            {
+                "backend": "in_memory",
+                "tenant_id": tenant_id,
+                "document_count": len(doc_items),
+                "returned_count": len(sliced_docs),
+                "truncated": len(doc_items) > len(sliced_docs),
+                "documents": sliced_docs,
+                "total_chunks": len(rt["chunks_hier"]),
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -207,12 +221,17 @@ def create_mcp_server(
         return json.dumps(out, ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def list_policy_packs() -> str:
-        """列出已加载的声明式规则包与 DriftRadar invariants.v1 权威不变量规则摘要。"""
+    def list_policy_packs(limit: int = 50) -> str:
+        """列出已加载的声明式规则包与 DriftRadar invariants.v1 权威不变量规则摘要（支持 limit 截断）。"""
+        cap = min(max(1, int(limit)), 200)
         raw = rt["policy_registry"].list_summary()
+        rules = raw["rules"]
+        sliced = rules[:cap]
         compact = {
             "packs": [{"pack_id": p["pack_id"], "rule_count": p["rule_count"], "source_format": p.get("source_format")} for p in raw["packs"]],
             "total_rules": raw["total_rules"],
+            "returned_rules": len(sliced),
+            "truncated": len(rules) > len(sliced),
             "rules": [
                 {
                     "concept_key": r["concept_key"],
@@ -223,7 +242,7 @@ def create_mcp_server(
                     "display": r["display"],
                     "source": r["source_path"],
                 }
-                for r in raw["rules"]
+                for r in sliced
             ],
         }
         return json.dumps(compact, ensure_ascii=False)
