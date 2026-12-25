@@ -16,10 +16,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install lightweight CI dependencies
+      - name: Install slim CiteFlow package + Office parsers (zero PyTorch)
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi httpx pydantic pymupdf python-docx openpyxl python-multipart rank-bm25 pyyaml numpy openai mcp
+          pip install -e ".[office]"
+      - name: Verify unified CLI entrypoint
+        run: |
+          citeflow --help
+          citeflow status
       - name: Run full CiteFlow unit & adversarial regression tests
         env:
           PYTHONPATH: .

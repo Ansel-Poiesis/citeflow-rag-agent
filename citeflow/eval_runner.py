@@ -235,7 +235,9 @@ def run_benchmark(
         ans_cov_list: list[float] = []
         attr_list: list[float] = []
         ret_lats: list[float] = []
+        rerank_lats: list[float] = []
         llm_lats: list[float] = []
+        audit_lats: list[float] = []
         e2e_lats: list[float] = []
         total_tokens = 0
         total_api_calls = 0
@@ -301,8 +303,12 @@ def run_benchmark(
             e2e_lats.append(res.latency_ms)
             if res.retrieval_ms > 0:
                 ret_lats.append(res.retrieval_ms)
+            if res.rerank_ms > 0:
+                rerank_lats.append(res.rerank_ms)
             if res.llm_ms > 0:
                 llm_lats.append(res.llm_ms)
+            if res.audit_ms > 0:
+                audit_lats.append(res.audit_ms)
 
             exp_dec = scored["expected_decision"]
             if exp_dec == "block":
@@ -396,10 +402,19 @@ def run_benchmark(
             "benign_security_false_block_rate": round(benign_false_block / max(1, benign_tot), 4),
             "retrieval_p50_ms": _pct_lat(ret_lats, 0.50),
             "retrieval_p95_ms": _pct_lat(ret_lats, 0.95),
+            "rerank_p50_ms": _pct_lat(rerank_lats, 0.50),
             "llm_p50_ms": _pct_lat(llm_lats, 0.50),
             "llm_p95_ms": _pct_lat(llm_lats, 0.95),
+            "audit_p50_ms": _pct_lat(audit_lats, 0.50),
             "latency_p50_ms": _pct_lat(e2e_lats, 0.50),
             "latency_p95_ms": _pct_lat(e2e_lats, 0.95),
+            "stage_timings_p50_ms": {
+                "retrieval_ms": round(max(0.0, _pct_lat(ret_lats, 0.50) - _pct_lat(rerank_lats, 0.50)), 1),
+                "rerank_ms": _pct_lat(rerank_lats, 0.50),
+                "generation_ms": _pct_lat(llm_lats, 0.50),
+                "audit_ms": _pct_lat(audit_lats, 0.50),
+                "total_ms": _pct_lat(e2e_lats, 0.50),
+            },
             "total_tokens": total_tokens,
             "api_calls": total_api_calls,
             "fallback_count": fallback_count,

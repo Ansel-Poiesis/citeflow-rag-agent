@@ -263,7 +263,9 @@ class HybridRetriever:
             }
 
         rerank_cands = rrf_order[: min(len(rrf_order), max(top_k * 3, 14))]
+        t_rr0 = time.perf_counter()
         rr_scores = self.models.rerank(query, [chunks_snap[idx].content for idx in rerank_cands])
+        rerank_ms = round((time.perf_counter() - t_rr0) * 1000, 1)
         scored_pairs = sorted(zip(rerank_cands, rr_scores), key=lambda x: x[1], reverse=True)
 
         hits: list[RetrievedHit] = []
@@ -294,6 +296,7 @@ class HybridRetriever:
         return hits, {
             "mode": mode,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "rerank_ms": rerank_ms,
             "candidate_count": len(rerank_cands),
             "authorized_pool": len(eligible_indices),
             "embedder": self.models.active_embedder_label,

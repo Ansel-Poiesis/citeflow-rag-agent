@@ -35,6 +35,15 @@ def build_runtime(
         reranker_model=cfg.reranker_model,
         device=cfg.device,
         use_lexical_stub=use_lexical_stub,
+        embed_backend=cfg.embed_backend,
+        embedding_api_base=cfg.embedding_api_base,
+        embedding_api_key=cfg.embedding_api_key,
+        embedding_api_model=cfg.embedding_api_model,
+        rerank_api_base=cfg.rerank_api_base,
+        rerank_api_key=cfg.rerank_api_key,
+        rerank_api_model=cfg.rerank_api_model,
+        cache_size=cfg.cache_size,
+        inference_concurrency=cfg.inference_concurrency,
     )
     chunks_naive = build_corpus_chunks(active_corpus_dir, strategy="fixed_naive")
     chunks_hier = build_corpus_chunks(active_corpus_dir, strategy="hierarchical_parent_child")

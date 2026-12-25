@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import queue
 import threading
@@ -15,7 +16,12 @@ from typing import Any, Generator
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+# Ensure Windows registries never mis-serve native ES modules as text/plain
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
 
 from citeflow.auth import AuthError, AuthenticatedPrincipal, BearerAuthConfig, verify_bearer_token
 from citeflow.evidence_security import LEVEL_RANK, RequestSecurityContext
@@ -108,7 +114,10 @@ def create_app(
 
     app = FastAPI(title="CiteFlow v3.0 · Auditable Enterprise Knowledge Decision Runtime")
     app.state.runtime = rt
-    web_index = Path(__file__).resolve().parent / "web" / "index.html"
+    web_dir = Path(__file__).resolve().parent / "web"
+    web_index = web_dir / "index.html"
+    if web_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(web_dir)), name="web_assets")
 
     @app.middleware("http")
     async def _request_id_and_zero_pii_access_log(request: Request, call_next):
@@ -336,6 +345,7 @@ def create_app(
             "version": "3.0",
             "embedder": rt["models"].active_embedder_label,
             "reranker": rt["models"].active_reranker_label,
+            "embed_backend": cfg.embed_backend,
             "device": rt["models"].device,
             "auth_mode": auth_mode,
             "persistent_store": use_persistent_store,
@@ -346,6 +356,10 @@ def create_app(
             "policy_packs_count": len(policy_registry.packs),
             "policy_rules_count": len(policy_registry.rules),
             "abstain_threshold": cfg.rerank_abstain_threshold,
+            "cache_stats": rt["models"].cache_stats(),
+            "vector_cache_stats": (
+                rt["retriever_hier"].cache_stats() if hasattr(rt["retriever_hier"], "cache_stats") else None
+            ),
             "trace_stats": store.summary_stats(tenant_id=principal.tenant_id),
         }
 
@@ -453,6 +467,54 @@ def create_app(
                 for c in matched
             ],
         }
+
+    def _authorize_doc_access(doc_id: str, principal: AuthenticatedPrincipal) -> dict[str, Any]:
+        max_lvl_rank = LEVEL_RANK.get(principal.max_security_level, 2)
+        if corpus_store is None:
+            raise HTTPException(status_code=400, detail="当前为内存模式，文档版本历史与 Diff 需要开启 SQLite 持久化模式")
+        doc = corpus_store.get_document(doc_id, principal.tenant_id)
+        if doc is None or int(doc.get("deleted", 0)) != 0:
+            raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
+        roles = set(json.loads(doc["acl_roles_json"]))
+        if not principal.roles.intersection(roles) or LEVEL_RANK.get(doc["security_level"], 4) > max_lvl_rank:
+            raise HTTPException(status_code=404, detail=f"未找到文档 {doc_id}")
+        return doc
+
+    @app.get("/api/documents/{doc_id}/versions")
+    def get_document_versions(
+        doc_id: str,
+        principal: AuthenticatedPrincipal = Depends(_resolve_principal),
+    ) -> dict[str, Any]:
+        doc = _authorize_doc_access(doc_id, principal)
+        assert corpus_store is not None
+        versions = corpus_store.list_document_versions(doc_id, principal.tenant_id)
+        return {
+            "doc_id": doc_id,
+            "doc_name": doc["doc_name"],
+            "tenant_id": principal.tenant_id,
+            "current_version": int(doc["version"]),
+            "versions": versions,
+        }
+
+    @app.get("/api/documents/{doc_id}/diff")
+    def get_document_diff(
+        doc_id: str,
+        from_version: int | None = None,
+        to_version: int | None = None,
+        principal: AuthenticatedPrincipal = Depends(_resolve_principal),
+    ) -> dict[str, Any]:
+        _authorize_doc_access(doc_id, principal)
+        assert corpus_store is not None
+        try:
+            return corpus_store.diff_document_versions(
+                doc_id,
+                principal.tenant_id,
+                from_version=from_version,
+                to_version=to_version,
+                policy_registry=policy_registry,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/documents")
     async def upload_document(
@@ -589,6 +651,7 @@ def create_app(
 
         def _worker() -> None:
             try:
+                ev_queue.put(("start", {"query": q, "pipeline_mode": payload.pipeline_mode}))
                 res = agent.run(
                     q,
                     pipeline_mode=payload.pipeline_mode,
@@ -599,7 +662,10 @@ def create_app(
                     simulate_poison=payload.simulate_poison,
                     on_step=lambda st: ev_queue.put(("step", st)),
                 )
-                ev_queue.put(("result", res.to_dict()))
+                if res.blocked and res.security_audit.get("version_conflict"):
+                    ev_queue.put(("error", {"status": 409, "detail": res.abstain_reason}))
+                else:
+                    ev_queue.put(("result", res.to_dict()))
             except Exception as exc:
                 ev_queue.put(("error", {"detail": f"{type(exc).__name__}: {exc}"}))
             finally:

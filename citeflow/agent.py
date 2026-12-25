@@ -128,8 +128,11 @@ class AgentRunResult:
     total_tokens: int
     api_calls: int = 0
     trace_id: int | None = None
+    rerank_ms: float = 0.0
+    audit_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
+        pure_retrieve_ms = round(max(0.0, self.retrieval_ms - self.rerank_ms), 1)
         return {
             "trace_id": self.trace_id,
             "query": self.query,
@@ -155,8 +158,17 @@ class AgentRunResult:
             "schema_error": self.schema_error,
             "top_score": self.top_score,
             "retrieval_ms": self.retrieval_ms,
+            "rerank_ms": self.rerank_ms,
             "llm_ms": self.llm_ms,
+            "audit_ms": self.audit_ms,
             "latency_ms": self.latency_ms,
+            "stage_timings_ms": {
+                "retrieval_ms": pure_retrieve_ms,
+                "rerank_ms": round(self.rerank_ms, 1),
+                "generation_ms": round(self.llm_ms, 1),
+                "audit_ms": round(self.audit_ms, 1),
+                "total_ms": round(self.latency_ms, 1),
+            },
             "total_tokens": self.total_tokens,
             "api_calls": self.api_calls,
         }
@@ -265,6 +277,7 @@ class CiteFlowAgent:
 
         # Stage 3: Retrieval (STRICT ACL & security-level pre-filtering ALWAYS enforced on REAL corpus!)
         t_ret_0 = time.perf_counter()
+        rerank_ms_total = 0.0
         active_hier = self.retriever_hierarchical
         max_lvl_rank = LEVEL_RANK.get(sec.max_security_level, 2)
         allowed_lvls = {lvl for lvl, rk in LEVEL_RANK.items() if rk <= max_lvl_rank}
@@ -306,7 +319,8 @@ class CiteFlowAgent:
                     allowed_levels=allowed_lvls,
                     enforce_acl=True,
                 )
-                hop_logs.append({"hop": hop_idx, "subquery": sq, "hits": len(h_list), "latency_ms": h_meta["latency_ms"]})
+                hop_logs.append({"hop": hop_idx, "subquery": sq, "hits": len(h_list), "latency_ms": h_meta["latency_ms"], "vector_cache_hit": h_meta.get("vector_cache_hit")})
+                rerank_ms_total += float(h_meta.get("rerank_ms") or 0.0)
                 # Guarantee minimum quota per subquery before competitive merging
                 for h in h_list[:quota_per_hop]:
                     if h.chunk.parent_id not in merged_by_parent:
@@ -319,7 +333,9 @@ class CiteFlowAgent:
             # If multiple subqueries ran, unify relevance scoring against original query while keeping multi-hop diversity
             merged_hits = list(merged_by_parent.values())
             if len(subqueries) > 1 and merged_hits:
+                t_urr0 = time.perf_counter()
                 unified_scores = active_hier.models.rerank(query, [h.chunk.content for h in merged_hits])
+                rerank_ms_total += (time.perf_counter() - t_urr0) * 1000.0
                 for h, u_sc in zip(merged_hits, unified_scores):
                     # Blend unified query relevance with sub-hop peak score so secondary-hop facts aren't starved
                     blended = max(u_sc, 0.72 * float(h.rerank_score or 0.0) + 0.28 * u_sc)
@@ -472,6 +488,7 @@ class CiteFlowAgent:
             )
 
         # Stage 8: Strict Citation & Claim-Level Evidence Audit (+ optional DriftRadar Invariant cross-check)
+        t_audit_0 = time.perf_counter()
         cit_audit = audit_citations_strict(gen.citations, llm_hits)
         claim_audit = audit_claims_and_derivations(gen.claims, gen.derivations, hits)
         if self.policy_registry is not None and gen.claims:
@@ -489,6 +506,7 @@ class CiteFlowAgent:
                     })
                 claim_audit["all_passed"] = False
                 claim_audit["verdict"] = "block"
+        audit_ms = round((time.perf_counter() - t_audit_0) * 1000, 1)
 
         final_decision = gen.decision
         final_answer = gen.answer
@@ -616,7 +634,9 @@ class CiteFlowAgent:
             schema_error=gen.schema_error,
             top_score=top_score,
             retrieval_ms=retrieval_ms,
+            rerank_ms=round(rerank_ms_total, 1),
             llm_ms=gen.llm_latency_ms,
+            audit_ms=audit_ms,
             latency_ms=latency,
             total_tokens=gen.total_tokens,
             api_calls=gen.api_calls,

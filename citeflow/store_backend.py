@@ -1,11 +1,14 @@
-"""Persistent versioned SQLite (WAL + FTS5) corpus store with tenant-scoped keys, fail-closed ACL & deterministic closing."""
+"""Persistent versioned SQLite (WAL + FTS5) corpus store with in-memory vector snapshot cache, version diff & fail-closed ACL."""
 
 from __future__ import annotations
 
 import contextlib
+import difflib
 import hashlib
 import json
+import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +22,7 @@ from citeflow.ingest import ChunkRecord
 from citeflow.retriever import RetrievedHit, tokenize_zh_en
 from citeflow.storage import SchemaVersionError
 
-CORPUS_SCHEMA_VERSION = 1
+CORPUS_SCHEMA_VERSION = 2
 
 CORPUS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -41,6 +44,20 @@ CREATE TABLE IF NOT EXISTS documents (
     deleted INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (tenant_id, doc_id)
+);
+
+CREATE TABLE IF NOT EXISTS document_versions (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    doc_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    doc_name TEXT NOT NULL,
+    doc_code TEXT NOT NULL,
+    security_level TEXT NOT NULL DEFAULT 'L2',
+    content_hash TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    snapshot_text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, doc_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
@@ -67,7 +84,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 
 CREATE INDEX IF NOT EXISTS idx_docs_tenant_deleted ON documents(tenant_id, deleted, security_level);
 CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc ON chunks(tenant_id, doc_id);
+CREATE INDEX IF NOT EXISTS idx_doc_versions_tenant_doc ON document_versions(tenant_id, doc_id, version DESC);
 """
+
+_NUM_TOKEN_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:%|折|万元|元|天|小时|分钟|ms|QPS|年|次|人))?")
 
 
 def _utc_now_iso() -> str:
@@ -88,13 +108,37 @@ def _safe_fts5_query(query: str, max_terms: int = 64) -> str:
     return " OR ".join(f'"{t}"' for t in seen)
 
 
+def _assemble_snapshot_text(chunks: list[ChunkRecord]) -> str:
+    parts: list[str] = []
+    for ch in chunks:
+        sec = (ch.section_path or "").strip()
+        body = (ch.content or "").strip()
+        if sec:
+            parts.append(f"## {sec}\n{body}")
+        else:
+            parts.append(body)
+    return "\n\n".join(parts)
+
+
 class PersistentCorpusStore:
-    """SQLite-backed versioned document & chunk store with tenant-scoped PKs, FTS5 lexical index and WAL concurrency."""
+    """SQLite-backed versioned document & chunk store with tenant-scoped PKs, FTS5 lexical index, version snapshots & WAL concurrency."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._mutation_lock = threading.RLock()
+        self._mutation_seq = 0
         self._init_and_verify_schema()
+
+    @property
+    def mutation_seq(self) -> int:
+        with self._mutation_lock:
+            return self._mutation_seq
+
+    def _bump_mutation_seq(self) -> int:
+        with self._mutation_lock:
+            self._mutation_seq += 1
+            return self._mutation_seq
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -121,17 +165,73 @@ class PersistentCorpusStore:
                             f"PersistentCorpusStore schema_version={ver} 高于当前支持版本 {CORPUS_SCHEMA_VERSION}"
                         )
             conn.executescript(CORPUS_SCHEMA_SQL)
-            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if not row:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(CORPUS_SCHEMA_VERSION),),
+            )
+            # Backfill version snapshots for active v1 documents that predate schema v2
+            missing = conn.execute(
+                """
+                SELECT d.tenant_id, d.doc_id, d.version, d.doc_name, d.doc_code,
+                       d.security_level, d.content_hash, d.updated_at
+                FROM documents d
+                WHERE d.deleted = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM document_versions dv
+                      WHERE dv.tenant_id = d.tenant_id AND dv.doc_id = d.doc_id AND dv.version = d.version
+                  )
+                """
+            ).fetchall()
+            for row in missing:
+                ch_rows = conn.execute(
+                    "SELECT section_path, content FROM chunks WHERE tenant_id = ? AND doc_id = ? ORDER BY rowid ASC",
+                    (row["tenant_id"], row["doc_id"]),
+                ).fetchall()
+                snap = "\n\n".join(
+                    (f"## {r['section_path']}\n{r['content']}" if r["section_path"] else str(r["content"]))
+                    for r in ch_rows
+                )
                 conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
-                    (str(CORPUS_SCHEMA_VERSION),),
+                    """
+                    INSERT OR IGNORE INTO document_versions (
+                        tenant_id, doc_id, version, doc_name, doc_code,
+                        security_level, content_hash, chunk_count, snapshot_text, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["tenant_id"],
+                        row["doc_id"],
+                        int(row["version"]),
+                        row["doc_name"],
+                        row["doc_code"],
+                        row["security_level"],
+                        row["content_hash"],
+                        len(ch_rows),
+                        snap,
+                        row["updated_at"],
+                    ),
                 )
 
     def ping(self) -> bool:
         with self._connect() as conn:
             conn.execute("SELECT 1").fetchone()
             return True
+
+    def db_fingerprint(self) -> tuple[int, int, int]:
+        """Fast lightweight signature combining in-process mutation_seq + SQLite schema/file change counters."""
+        try:
+            st = self.db_path.stat()
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            wal = self.db_path.with_name(self.db_path.name + "-wal")
+            if wal.exists():
+                wst = wal.stat()
+                mtime_ns ^= wst.st_mtime_ns
+                size += wst.st_size
+        except OSError:
+            mtime_ns, size = 0, 0
+        return (self.mutation_seq, mtime_ns, size)
 
     def upsert_document(
         self,
@@ -147,12 +247,13 @@ class PersistentCorpusStore:
         content_hash: str,
         chunks: list[ChunkRecord],
         embeddings: np.ndarray,
+        snapshot_text: str | None = None,
     ) -> dict[str, Any]:
         """
-        Idempotently upsert a tenant-scoped versioned document and its chunks + FTS5 entries:
+        Idempotently upsert a tenant-scoped versioned document and its chunks + FTS5 entries + version snapshot:
           - Two tenants may share identical doc_id / chunk_id with ZERO collision or overwrite!
           - If (tenant_id, doc_id) exists, is active (deleted=0), and metadata + content_hash are unchanged -> no-op.
-          - If changed (or previously deleted) -> bump version and atomically replace chunks & FTS5 rows.
+          - If changed (or previously deleted) -> bump version, archive snapshot, and atomically replace chunks & FTS5 rows.
         """
         if len(chunks) != len(embeddings):
             raise ValueError(f"Chunk count ({len(chunks)}) != embedding count ({len(embeddings)})")
@@ -240,6 +341,28 @@ class PersistentCorpusStore:
                 ),
             )
 
+            snap = snapshot_text if snapshot_text is not None else _assemble_snapshot_text(chunks)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO document_versions (
+                    tenant_id, doc_id, version, doc_name, doc_code,
+                    security_level, content_hash, chunk_count, snapshot_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tenant_id,
+                    doc_id,
+                    new_version,
+                    doc_name,
+                    doc_code,
+                    security_level,
+                    content_hash,
+                    len(chunks),
+                    snap,
+                    now,
+                ),
+            )
+
             for ch, vec in zip(chunks, embeddings):
                 blob = np.asarray(vec, dtype=np.float32).tobytes()
                 conn.execute(
@@ -269,13 +392,14 @@ class PersistentCorpusStore:
                     (tenant_id, ch.chunk_id, tok_text),
                 )
 
-            return {
-                "action": "updated" if existing is not None else "inserted",
-                "doc_id": doc_id,
-                "tenant_id": tenant_id,
-                "version": new_version,
-                "chunk_count": len(chunks),
-            }
+        self._bump_mutation_seq()
+        return {
+            "action": "updated" if existing is not None else "inserted",
+            "doc_id": doc_id,
+            "tenant_id": tenant_id,
+            "version": new_version,
+            "chunk_count": len(chunks),
+        }
 
     def ingest_chunk_records(
         self,
@@ -340,7 +464,162 @@ class PersistentCorpusStore:
                 "UPDATE documents SET deleted = 1, version = version + 1, updated_at = ? WHERE tenant_id = ? AND doc_id = ?",
                 (now, tenant_id, doc_id),
             )
-            return True
+        self._bump_mutation_seq()
+        return True
+
+    def list_document_versions(self, doc_id: str, tenant_id: str) -> list[dict[str, Any]]:
+        """Return version history metadata for a tenant-scoped document (newest first)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT version, doc_name, doc_code, security_level, content_hash, chunk_count, created_at
+                FROM document_versions
+                WHERE tenant_id = ? AND doc_id = ?
+                ORDER BY version DESC
+                """,
+                (tenant_id, doc_id),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def diff_document_versions(
+        self,
+        doc_id: str,
+        tenant_id: str,
+        from_version: int | None = None,
+        to_version: int | None = None,
+        *,
+        policy_registry: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Compute unified diff, numeric/policy threshold deltas, and impacted declarative policy rules
+        between two archived versions of a tenant-scoped document.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT version, doc_name, doc_code, security_level, content_hash, chunk_count, snapshot_text, created_at
+                FROM document_versions
+                WHERE tenant_id = ? AND doc_id = ?
+                ORDER BY version ASC
+                """,
+                (tenant_id, doc_id),
+            ).fetchall()
+
+        if not rows:
+            raise LookupError(f"未找到文档 {doc_id} 的版本历史记录")
+
+        by_ver = {int(r["version"]): dict(r) for r in rows}
+        ordered_vers = sorted(by_ver.keys())
+        v_to = to_version if to_version is not None else ordered_vers[-1]
+        if from_version is not None:
+            v_from = from_version
+        elif len(ordered_vers) >= 2:
+            v_from = ordered_vers[-2]
+        else:
+            v_from = ordered_vers[0]
+
+        if v_from not in by_ver or v_to not in by_ver:
+            raise LookupError(f"版本 v{v_from} 或 v{v_to} 不存在（可用版本：{ordered_vers}）")
+
+        rec_a = by_ver[v_from]
+        rec_b = by_ver[v_to]
+        lines_a = rec_a["snapshot_text"].splitlines()
+        lines_b = rec_b["snapshot_text"].splitlines()
+
+        unified = list(
+            difflib.unified_diff(
+                lines_a,
+                lines_b,
+                fromfile=f"{rec_a['doc_name']} (v{v_from})",
+                tofile=f"{rec_b['doc_name']} (v{v_to})",
+                lineterm="",
+                n=2,
+            )
+        )
+
+        removed_lines = [ln[1:] for ln in unified if ln.startswith("-") and not ln.startswith("---")]
+        added_lines = [ln[1:] for ln in unified if ln.startswith("+") and not ln.startswith("+++")]
+
+        # Detect concrete numeric/threshold deltas across removed vs added lines
+        numeric_changes: list[dict[str, Any]] = []
+        sm = difflib.SequenceMatcher(None, lines_a, lines_b)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "replace":
+                old_seg = " ".join(lines_a[i1:i2])
+                new_seg = " ".join(lines_b[j1:j2])
+                old_nums = _NUM_TOKEN_RE.findall(old_seg)
+                new_nums = _NUM_TOKEN_RE.findall(new_seg)
+                if old_nums != new_nums and (old_nums or new_nums):
+                    numeric_changes.append({
+                        "before_line": old_seg[:180],
+                        "after_line": new_seg[:180],
+                        "before_numbers": old_nums[:8],
+                        "after_numbers": new_nums[:8],
+                    })
+            elif tag == "insert":
+                new_seg = " ".join(lines_b[j1:j2])
+                new_nums = _NUM_TOKEN_RE.findall(new_seg)
+                if new_nums:
+                    numeric_changes.append({
+                        "before_line": "",
+                        "after_line": new_seg[:180],
+                        "before_numbers": [],
+                        "after_numbers": new_nums[:8],
+                    })
+            elif tag == "delete":
+                old_seg = " ".join(lines_a[i1:i2])
+                old_nums = _NUM_TOKEN_RE.findall(old_seg)
+                if old_nums:
+                    numeric_changes.append({
+                        "before_line": old_seg[:180],
+                        "after_line": "",
+                        "before_numbers": old_nums[:8],
+                        "after_numbers": [],
+                    })
+
+        # Cross-match changed text against loaded declarative policy rules (DriftRadar / YAML packs)
+        impacted_rules: list[dict[str, Any]] = []
+        changed_blob = "\n".join(removed_lines + added_lines).lower()
+        doc_name_low = rec_b["doc_name"].lower()
+        if policy_registry is not None and changed_blob.strip():
+            for rule in getattr(policy_registry, "rules", {}).values():
+                hits_reasons: list[str] = []
+                src_low = str(getattr(rule, "source_path", "") or "").lower()
+                if src_low and (src_low in doc_name_low or doc_name_low in src_low):
+                    hits_reasons.append("source_doc_match")
+                label = str(getattr(rule, "concept_label", "") or "")
+                if label and label.lower() in changed_blob:
+                    hits_reasons.append(f"label:{label}")
+                for kw in list(getattr(rule, "keywords", ()) or ()) + list(getattr(rule, "code_aliases", ()) or ()):
+                    al = str(kw).strip()
+                    if len(al) >= 2 and al.lower() in changed_blob:
+                        hits_reasons.append(f"keyword:{al}")
+                        break
+                if hits_reasons:
+                    impacted_rules.append({
+                        "concept_key": rule.concept_key,
+                        "concept_label": rule.concept_label,
+                        "display": rule.display,
+                        "pack_id": getattr(rule, "pack_id", ""),
+                        "match_reasons": hits_reasons,
+                    })
+
+        return {
+            "doc_id": doc_id,
+            "doc_name": rec_b["doc_name"],
+            "tenant_id": tenant_id,
+            "from_version": v_from,
+            "to_version": v_to,
+            "available_versions": ordered_vers,
+            "changed": v_from != v_to and bool(removed_lines or added_lines),
+            "added_count": len(added_lines),
+            "removed_count": len(removed_lines),
+            "diff_lines": unified,
+            "numeric_changes": numeric_changes[:20],
+            "impacted_rules": impacted_rules,
+            "from_meta": {k: rec_a[k] for k in ("version", "content_hash", "chunk_count", "created_at")},
+            "to_meta": {k: rec_b[k] for k in ("version", "content_hash", "chunk_count", "created_at")},
+        }
 
     def verify_chunk_version(
         self,
@@ -472,9 +751,9 @@ class PersistentCorpusStore:
 class PersistentHybridRetriever:
     """
     HybridRetriever-compatible persistent retriever backed by PersistentCorpusStore:
-      - Strict SQL WHERE pre-filtering on deleted=0, tenant_id, security_level (+ ACL role check)
-      - Fail-closed on empty allowed_levels=set() or empty user_roles=set() (NEVER fails open!)
-      - Exact NumPy cosine + SQLite FTS5 BM25 + truncated RRF + Cross-Encoder rerank + parent-child expansion
+      - In-memory vector snapshot cache invalidated automatically on any DB mutation (mutation_seq + file/WAL fingerprint)
+      - Strict ACL & security-level filtering (fail-closed on empty allowed_levels or empty user_roles!)
+      - Vectorized BLAS NumPy cosine + SQLite FTS5 BM25 + truncated RRF + Cross-Encoder rerank + parent-child expansion
     """
 
     def __init__(
@@ -491,6 +770,29 @@ class PersistentHybridRetriever:
         self._extra_vectors: np.ndarray | None = (
             models.encode_documents([c.content for c in self._extra_chunks]) if self._extra_chunks else None
         )
+        self._cache_lock = threading.RLock()
+        self._cache_sig: tuple[int, int, int] | None = None
+        self._cached_records: list[ChunkRecord] = []
+        self._cached_roles: list[frozenset[str]] = []
+        self._cached_vectors: list[np.ndarray] = []
+        self._cached_matrix: np.ndarray | None = None
+        self._cached_dim: int | None = None
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
+    def cache_stats(self) -> dict[str, Any]:
+        with self._cache_lock:
+            return {
+                "vector_cache_hits": self.cache_hits,
+                "vector_cache_misses": self.cache_misses,
+                "cached_chunks": len(self._cached_records),
+                "uniform_matrix_ready": self._cached_matrix is not None,
+                "vector_dim": self._cached_dim,
+            }
+
+    def invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cache_sig = None
 
     def with_extra_chunks(self, extra_chunks: list[ChunkRecord]) -> "PersistentHybridRetriever":
         if not extra_chunks:
@@ -502,6 +804,78 @@ class PersistentHybridRetriever:
             extra_chunks=self._extra_chunks + list(extra_chunks),
         )
 
+    def _get_snapshot(
+        self,
+    ) -> tuple[list[ChunkRecord], list[frozenset[str]], list[np.ndarray], np.ndarray | None, int | None, bool]:
+        sig = self.store.db_fingerprint()
+        with self._cache_lock:
+            if self._cache_sig == sig:
+                self.cache_hits += 1
+                return (
+                    self._cached_records,
+                    self._cached_roles,
+                    self._cached_vectors,
+                    self._cached_matrix,
+                    self._cached_dim,
+                    True,
+                )
+
+            sql = """
+                SELECT c.chunk_id, c.parent_id, c.section_path, c.page,
+                       c.content, c.parent_content, c.is_table, c.content_hash, c.embedding_blob,
+                       d.doc_name, d.doc_code, d.tenant_id, d.acl_roles_json,
+                       d.security_level, d.source_type, d.trust_level
+                FROM chunks c
+                INNER JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
+                WHERE d.deleted = 0
+            """
+            records: list[ChunkRecord] = []
+            roles_list: list[frozenset[str]] = []
+            vectors: list[np.ndarray] = []
+            with self.store._connect() as conn:
+                for row in conn.execute(sql).fetchall():
+                    acl_roles = tuple(json.loads(row["acl_roles_json"]))
+                    records.append(
+                        ChunkRecord(
+                            chunk_id=row["chunk_id"],
+                            doc_name=row["doc_name"],
+                            doc_code=row["doc_code"],
+                            section_path=row["section_path"],
+                            page=row["page"],
+                            content=row["content"],
+                            parent_id=row["parent_id"],
+                            parent_content=row["parent_content"],
+                            strategy="hierarchical_parent_child",
+                            is_table=bool(row["is_table"]),
+                            tenant_id=row["tenant_id"],
+                            acl_roles=acl_roles,
+                            security_level=row["security_level"],
+                            source_type=row["source_type"],
+                            trust_level=row["trust_level"],
+                            content_hash=row["content_hash"],
+                        )
+                    )
+                    roles_list.append(frozenset(acl_roles))
+                    # Copy buffer so memory is owned & aligned cleanly for BLAS
+                    vectors.append(np.frombuffer(row["embedding_blob"], dtype=np.float32).copy())
+
+            mat: np.ndarray | None = None
+            dim: int | None = None
+            if vectors:
+                first_dim = vectors[0].shape[0] if vectors[0].ndim == 1 else -1
+                if first_dim > 0 and all(v.ndim == 1 and v.shape[0] == first_dim for v in vectors):
+                    mat = np.vstack(vectors).astype(np.float32, copy=False)
+                    dim = int(first_dim)
+
+            self._cached_records = records
+            self._cached_roles = roles_list
+            self._cached_vectors = vectors
+            self._cached_matrix = mat
+            self._cached_dim = dim
+            self._cache_sig = self.store.db_fingerprint()
+            self.cache_misses += 1
+            return records, roles_list, vectors, mat, dim, False
+
     def _load_authorized_chunks(
         self,
         *,
@@ -509,64 +883,39 @@ class PersistentHybridRetriever:
         user_roles: set[str] | None,
         allowed_levels: set[str] | None,
         enforce_acl: bool,
-    ) -> tuple[list[ChunkRecord], list[np.ndarray]]:
+    ) -> tuple[list[ChunkRecord], np.ndarray | None, list[np.ndarray], bool]:
         # Fail-closed on explicit empty ACL sets!
         if enforce_acl:
             if allowed_levels is not None and len(allowed_levels) == 0:
-                return [], []
+                return [], None, [], True
             if user_roles is not None and len(user_roles) == 0:
-                return [], []
+                return [], None, [], True
 
-        clauses = ["d.deleted = 0"]
-        params: list[Any] = []
-        if enforce_acl:
-            clauses.append("d.tenant_id = ?")
-            params.append(tenant_id)
-            if allowed_levels is not None:
-                lvl_list = sorted(allowed_levels)
-                placeholders = ",".join("?" for _ in lvl_list)
-                clauses.append(f"d.security_level IN ({placeholders})")
-                params.extend(lvl_list)
+        all_recs, all_roles, all_vecs, full_mat, full_dim, cache_hit = self._get_snapshot()
 
-        sql = f"""
-            SELECT c.chunk_id, c.parent_id, c.section_path, c.page,
-                   c.content, c.parent_content, c.is_table, c.content_hash, c.embedding_blob,
-                   d.doc_name, d.doc_code, d.tenant_id, d.acl_roles_json,
-                   d.security_level, d.source_type, d.trust_level
-            FROM chunks c
-            INNER JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
-            WHERE {' AND '.join(clauses)}
-        """
-        records: list[ChunkRecord] = []
-        vectors: list[np.ndarray] = []
-        with self.store._connect() as conn:
-            for row in conn.execute(sql, params).fetchall():
-                acl_roles = tuple(json.loads(row["acl_roles_json"]))
-                if enforce_acl and user_roles is not None and not user_roles.intersection(acl_roles):
+        matched_indices: list[int] = []
+        for idx, (ch, ch_roles) in enumerate(zip(all_recs, all_roles)):
+            if enforce_acl:
+                if ch.tenant_id != tenant_id:
                     continue
-                ch = ChunkRecord(
-                    chunk_id=row["chunk_id"],
-                    doc_name=row["doc_name"],
-                    doc_code=row["doc_code"],
-                    section_path=row["section_path"],
-                    page=row["page"],
-                    content=row["content"],
-                    parent_id=row["parent_id"],
-                    parent_content=row["parent_content"],
-                    strategy="hierarchical_parent_child",
-                    is_table=bool(row["is_table"]),
-                    tenant_id=row["tenant_id"],
-                    acl_roles=acl_roles,
-                    security_level=row["security_level"],
-                    source_type=row["source_type"],
-                    trust_level=row["trust_level"],
-                    content_hash=row["content_hash"],
-                )
-                vec = np.frombuffer(row["embedding_blob"], dtype=np.float32)
-                records.append(ch)
-                vectors.append(vec)
+                if allowed_levels is not None and ch.security_level not in allowed_levels:
+                    continue
+                if user_roles is not None and not ch_roles.intersection(user_roles):
+                    continue
+            matched_indices.append(idx)
+
+        records = [all_recs[i] for i in matched_indices]
+        mat_slice: np.ndarray | None = None
+        vectors: list[np.ndarray] = []
+
+        if full_mat is not None and matched_indices:
+            mat_slice = full_mat[matched_indices]
+        elif matched_indices:
+            vectors = [all_vecs[i] for i in matched_indices]
 
         if self._extra_chunks and self._extra_vectors is not None:
+            extra_recs: list[ChunkRecord] = []
+            extra_vecs: list[np.ndarray] = []
             for ch, vec in zip(self._extra_chunks, self._extra_vectors):
                 if enforce_acl:
                     if ch.tenant_id != tenant_id:
@@ -575,10 +924,19 @@ class PersistentHybridRetriever:
                         continue
                     if user_roles is not None and not user_roles.intersection(ch.acl_roles):
                         continue
-                records.append(ch)
-                vectors.append(np.asarray(vec, dtype=np.float32))
+                extra_recs.append(ch)
+                extra_vecs.append(np.asarray(vec, dtype=np.float32))
+            if extra_recs:
+                if mat_slice is not None and all(v.shape[0] == full_dim for v in extra_vecs):
+                    mat_slice = np.vstack([mat_slice, np.vstack(extra_vecs)])
+                else:
+                    if mat_slice is not None:
+                        vectors = [mat_slice[i] for i in range(mat_slice.shape[0])]
+                        mat_slice = None
+                    vectors.extend(extra_vecs)
+                records.extend(extra_recs)
 
-        return records, vectors
+        return records, mat_slice, vectors, cache_hit
 
     def _fts5_scores(
         self,
@@ -645,7 +1003,7 @@ class PersistentHybridRetriever:
         enforce_acl: bool = True,
     ) -> tuple[list[RetrievedHit], dict[str, Any]]:
         t0 = time.perf_counter()
-        chunks, vectors = self._load_authorized_chunks(
+        chunks, mat_slice, vectors, cache_hit = self._load_authorized_chunks(
             tenant_id=tenant_id,
             user_roles=user_roles,
             allowed_levels=allowed_levels,
@@ -654,21 +1012,24 @@ class PersistentHybridRetriever:
         if not chunks:
             return [], {
                 "latency_ms": 0.0,
+                "rerank_ms": 0.0,
                 "mode": mode,
                 "candidate_count": 0,
                 "authorized_pool": 0,
                 "backend": "sqlite_fts5_persistent",
+                "vector_cache_hit": cache_hit,
             }
 
         q_vec = np.asarray(self.models.encode_queries([query])[0], dtype=np.float32)
-        # Guard against mixed embedding dimensions (e.g., DB seeded with lexical stub then queried with BGE)
-        dims_match = bool(vectors) and all(v.ndim == 1 and v.shape[0] == q_vec.shape[0] for v in vectors)
-        if dims_match:
-            mat = np.vstack(vectors)
-            dense_arr = np.dot(mat, q_vec)
+        if mat_slice is not None and mat_slice.shape[1] == q_vec.shape[0]:
+            dense_arr = mat_slice @ q_vec
         else:
-            re_mat = np.asarray(self.models.encode_documents([c.content for c in chunks]), dtype=np.float32)
-            dense_arr = np.dot(re_mat, q_vec)
+            dims_match = bool(vectors) and all(v.ndim == 1 and v.shape[0] == q_vec.shape[0] for v in vectors)
+            if dims_match:
+                dense_arr = np.vstack(vectors) @ q_vec
+            else:
+                re_mat = np.asarray(self.models.encode_documents([c.content for c in chunks]), dtype=np.float32)
+                dense_arr = re_mat @ q_vec
 
         n = len(chunks)
         dense_by_idx = {i: float(dense_arr[i]) for i in range(n)}
@@ -696,9 +1057,11 @@ class PersistentHybridRetriever:
             return hits, {
                 "mode": mode,
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "rerank_ms": 0.0,
                 "candidate_count": len(selected),
                 "authorized_pool": n,
                 "backend": "sqlite_fts5_persistent",
+                "vector_cache_hit": cache_hit,
                 "embedder": self.models.active_embedder_label,
                 "reranker": "disabled",
             }
@@ -755,15 +1118,19 @@ class PersistentHybridRetriever:
             return hits, {
                 "mode": mode,
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "rerank_ms": 0.0,
                 "candidate_count": len(pool_list),
                 "authorized_pool": n,
                 "backend": "sqlite_fts5_persistent",
+                "vector_cache_hit": cache_hit,
                 "embedder": self.models.active_embedder_label,
                 "reranker": "disabled",
             }
 
         rerank_cands = rrf_order[: min(len(rrf_order), max(top_k * 3, 14))]
+        t_rr0 = time.perf_counter()
         rr_scores = self.models.rerank(query, [chunks[idx].content for idx in rerank_cands])
+        rerank_ms = round((time.perf_counter() - t_rr0) * 1000, 1)
         scored_pairs = sorted(zip(rerank_cands, rr_scores), key=lambda x: x[1], reverse=True)
 
         hits: list[RetrievedHit] = []
@@ -794,9 +1161,11 @@ class PersistentHybridRetriever:
         return hits, {
             "mode": mode,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "rerank_ms": rerank_ms,
             "candidate_count": len(rerank_cands),
             "authorized_pool": n,
             "backend": "sqlite_fts5_persistent",
+            "vector_cache_hit": cache_hit,
             "embedder": self.models.active_embedder_label,
             "reranker": self.models.active_reranker_label,
             "reranker_is_fallback": self.models.reranker_is_fallback,
