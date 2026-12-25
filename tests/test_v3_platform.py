@@ -407,7 +407,10 @@ class CiteFlowV3PlatformTest(unittest.TestCase):
         if hasattr(mcp, "list_tools"):
             listed = asyncio.run(mcp.list_tools())
             tool_names = {t.name for t in listed}
-            schemas = {t.name: (t.inputSchema or {}).get("properties", {}) for t in listed}
+            schemas = {
+                t.name: (getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {}).get("properties", {})
+                for t in listed
+            }
             self.assertIn("limit", schemas["list_kb_documents"])
             self.assertIn("limit", schemas["list_policy_packs"])
         else:
