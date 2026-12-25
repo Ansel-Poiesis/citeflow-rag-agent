@@ -97,7 +97,10 @@ def create_mcp_server(
     use_persistent_store: bool | None = None,
     use_lexical_stub: bool | None = None,
 ):
-    from mcp.server.fastmcp import FastMCP
+    try:
+        from mcp.server.mcpserver import MCPServer as _MCPServer  # mcp >= 2.0
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as _MCPServer  # mcp 1.x
 
     persist = (
         use_persistent_store
@@ -110,7 +113,7 @@ def create_mcp_server(
         else os.getenv("CITEFLOW_USE_LEXICAL_STUB", "0").strip() in ("1", "true", "yes")
     )
 
-    mcp = FastMCP("citeflow-enterprise-kb")
+    mcp = _MCPServer("citeflow-enterprise-kb")
     rt = build_runtime(root_dir, use_lexical_stub=stub, use_persistent_store=persist)
 
     @mcp.tool()

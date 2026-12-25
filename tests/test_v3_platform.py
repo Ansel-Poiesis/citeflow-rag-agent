@@ -400,9 +400,15 @@ class CiteFlowV3PlatformTest(unittest.TestCase):
         # HO-RISK-01 is no longer falsely blocked!
         self.assertGreaterEqual(v3["passed_cases"], 19)
 
-        # MCP server instantiates cleanly with persistent store & 6 tools
+        # MCP server instantiates cleanly across both mcp 1.x (FastMCP) and mcp 2.x (MCPServer)
+        import asyncio
+
         mcp = create_mcp_server(self.tmp_dir, use_persistent_store=True, use_lexical_stub=True)
-        tool_names = set(mcp._tool_manager._tools.keys())
+        if hasattr(mcp, "list_tools"):
+            listed = asyncio.run(mcp.list_tools())
+            tool_names = {t.name for t in listed}
+        else:
+            tool_names = set(mcp._tool_manager._tools.keys())
         self.assertTrue({
             "list_kb_documents",
             "search_enterprise_kb",
