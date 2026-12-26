@@ -291,8 +291,10 @@ def _match_value_in_cell(val: Any, cell: str, unit: str = "") -> str:
         num_res = _match_numeric_in_text(val, cell, unit=eff_unit)
         if num_res != "none":
             return num_res
-        if c_dec == Decimal("0"):
-            if any(k in cell for k in ("免", "不享受", "0%")):
+        # A literal 0% must have matched a whole number above. Neither the suffix
+        # of 30% nor a partial fee reduction ("减免 500 元") is a zero charge.
+        if c_dec == 0 and (not eff_unit or eff_unit.lower().startswith("cny")):
+            if re.fullmatch(r"免(?:收)?(?:(?:实施(?:交付)?|交付|服务|安装|配送)?费)?|不享受(?:住宿补贴|伙食补助)", _norm_text(cell)):
                 return "zero_clause"
         return "none"
 

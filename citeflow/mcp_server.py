@@ -51,6 +51,10 @@ def build_runtime(
 
     policy_registry = PolicyPackRegistry()
     policy_packs_dir = cfg.root_dir / "data" / "policy_packs"
+    if not policy_packs_dir.exists():
+        packaged_packs_dir = Path(__file__).resolve().parent / "data" / "policy_packs"
+        if packaged_packs_dir.exists():
+            policy_packs_dir = packaged_packs_dir
     policy_registry.load_directory(policy_packs_dir)
 
     ret_naive = HybridRetriever(chunks_naive, models, rrf_k=cfg.hybrid_rrf_k)

@@ -1,0 +1,58 @@
+pack_id: "procurement-holdout-v1"
+name: "企业采购审批与数据留存声明式规则包（示例扩展）"
+source_doc: "01-企业采购审批与数据留存制度-v1.0.md"
+
+rules:
+  - concept_key: "procurement.emergency_repair_cap"
+    concept_label: "紧急线上故障抢修先执行后补单上限"
+    scope: "global"
+    dimension: "currency"
+    operator: "<="
+    value: 30000
+    comparable_value: 30000
+    canonical_unit: "cny"
+    display: "<= 30,000 元"
+    source_path: "01-企业采购审批与数据留存制度-v1.0.md"
+    source_excerpt: "紧急线上故障抢修采购先执行后补单的单笔金额上限为 30,000 元，须在故障恢复后 48 小时内补齐审批。"
+    keywords: ["紧急抢修", "先执行后补单", "故障抢修采购"]
+    required_inputs:
+      - name: "amount"
+        label: "本次紧急抢修采购金额（元）"
+        type: "number"
+        suggested: 25000
+
+  - concept_key: "audit.export_secondary_approval_rows"
+    concept_label: "审计记录单次导出免二次授权行数上限"
+    scope: "global"
+    dimension: "count"
+    operator: "<="
+    value: 10000
+    comparable_value: 10000
+    canonical_unit: "rows"
+    display: "<= 10,000 条"
+    source_path: "01-企业采购审批与数据留存制度-v1.0.md"
+    source_excerpt: "单次导出超过 10,000 条审计记录需要信息安全负责人二次授权。"
+    keywords: ["审计记录导出", "二次授权", "审计抽检导出"]
+    required_inputs:
+      - name: "row_count"
+        label: "计划单次导出的审计记录条数"
+        type: "number"
+        suggested: 12000
+
+  - concept_key: "retention.debug_log_max_days"
+    concept_label: "临时调试与诊断日志最长留存天数"
+    scope: "global"
+    dimension: "duration"
+    operator: "<="
+    value: 30
+    comparable_value: 30
+    canonical_unit: "day"
+    display: "<= 30 天"
+    source_path: "01-企业采购审批与数据留存制度-v1.0.md"
+    source_excerpt: "临时调试与诊断日志最长留存上限为 30 天，严禁打印明文 API Key。"
+    keywords: ["调试日志留存", "诊断日志留存"]
+    required_inputs:
+      - name: "retention_days"
+        label: "计划留存天数（天）"
+        type: "number"
+        suggested: 45

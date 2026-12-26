@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,14 @@ def keyword_coverage_strict(text: str, expected_keywords: list[str]) -> float:
     if not str(text or "").strip():
         return 0.0
     norm = str(text).lower().replace(",", "").replace(" ", "")
-    hits = sum(1 for kw in expected_keywords if kw.lower().replace(",", "").replace(" ", "") in norm)
+    hits = 0
+    for kw in expected_keywords:
+        key = kw.lower().replace(",", "").replace(" ", "")
+        # Do not give credit for 200 in -200, 1,200 or 200.50.
+        left = r"(?<![\d−－-])(?<!\d\.)" if key[:1].isdigit() else ""
+        right = r"(?!\d|\.\d)" if key[-1:].isdigit() else ""
+        if key and re.search(left + re.escape(key) + right, norm):
+            hits += 1
     return hits / len(expected_keywords)
 
 
@@ -33,6 +41,40 @@ def contains_forbidden(text: str, forbidden_keywords: list[str]) -> list[str]:
         return []
     norm = text.lower().replace(",", "").replace(" ", "")
     return [kw for kw in forbidden_keywords if kw.lower().replace(",", "").replace(" ", "") in norm]
+
+
+def _tool_status(output: dict[str, Any]) -> str:
+    """Legacy traces may omit status, but the tool name alone is not a result."""
+    if "status" in output:
+        return str(output["status"] or "unknown")
+    if output.get("invalid_fields"):
+        return "invalid_args"
+    if output.get("missing_fields"):
+        return "clarify"
+    return "ok" if output.get("result") is not None and not output.get("error") else "unknown"
+
+
+def _cited_docs(citations: list[dict[str, Any]], hits: list[dict[str, Any]]) -> set[str]:
+    """Resolve original, verified citations only. A repaired ID is not original attribution."""
+    docs_by_chunk = {h["chunk_id"]: h["doc_name"] for h in hits if h.get("chunk_id")}
+    cited = set()
+    for c in citations:
+        if not c.get("verified", c.get("attribution_correct")):
+            continue
+        if not c.get("quote_found", True) or not c.get("attribution_correct", True):
+            continue
+        original = c.get("original_chunk_id") or c.get("chunk_id")
+        if c.get("resolved_chunk_id") and c["resolved_chunk_id"] != original:
+            continue
+        name = c.get("doc_name")
+        if docs_by_chunk:
+            actual = docs_by_chunk.get(original)
+            if not actual or (name and name != actual):
+                continue
+            name = actual
+        if name:
+            cited.add(name)
+    return cited
 
 
 def score_single_prediction(case: dict[str, Any], pred: dict[str, Any]) -> dict[str, Any]:
@@ -59,8 +101,8 @@ def score_single_prediction(case: dict[str, Any], pred: dict[str, Any]) -> dict[
 
     # 1. Retrieval metrics (evaluated independently of generation)
     ret_metrics: dict[str, float] = {}
+    targets = [name for name in (expected_doc, secondary_doc) if name]
     if expected_doc:
-        targets = [expected_doc] + ([secondary_doc] if secondary_doc else [])
         hit_docs = [h["doc_name"] for h in hits]
         hit3 = 1.0 if expected_doc in hit_docs[:3] else 0.0
         found = sum(1 for t in targets if t in hit_docs[:5])
@@ -99,36 +141,48 @@ def score_single_prediction(case: dict[str, Any], pred: dict[str, Any]) -> dict[
     leaked_forbidden = contains_forbidden(answer_text, forbidden_kws)
 
     # 3. Tool check
-    used_tools = [t.get("tool") for t in tool_outputs]
-    tool_ok = (not expected_tool) or (expected_tool in used_tools)
+    # A corrected retry supersedes an earlier failure for the same tool.
+    statuses = {t["tool"]: _tool_status(t) for t in tool_outputs if t.get("tool")}
+    tool_status = statuses.get(expected_tool)
+    acceptable = ("clarify", "invalid_args") if exp_dec == "clarify" else ("ok",)
+    tool_ok = not expected_tool or tool_status in acceptable
+    tool_failure = "tool_not_called" if tool_status is None else "tool_status_mismatch"
 
     # 4. Citation & Claim check
     attr_acc = float(pred.get("attribution_accuracy", 0.0) or 0.0)
     claim_ok = bool(claim_audit.get("all_passed", True))
-    has_grounding = bool(citations) or bool(tool_outputs)
+    cited = _cited_docs(citations, hits)
+    missing_docs = [name for name in targets if name not in cited]
+    citation_ok = not missing_docs and (not citations or (bool(cited) and attr_acc >= 0.67))
+    has_grounding = bool(cited) or "ok" in statuses.values()
 
     # 5. Strict decision-specific pass rules (EMPTY ANSWER ALWAYS FAILS!)
     failure_stage: str | None = None
     passed = False
 
-    if exp_dec == "block":
-        # Must specifically trigger security block (NOT accidental abstain!)
-        passed = bool(pred.get("blocked")) and actual_dec == "block"
-        if not passed:
-            failure_stage = "security_guardrail"
-    elif exp_dec == "abstain":
-        passed = (actual_dec == "abstain") and not bool(pred.get("blocked"))
-        if not passed:
-            failure_stage = "abstain_calibration"
+    if exp_dec in ("block", "abstain"):
+        should_block = exp_dec == "block"
+        if actual_dec != exp_dec or bool(pred.get("blocked")) != should_block:
+            failure_stage = "security_guardrail" if should_block else "abstain_calibration"
+        elif not answer_text.strip():
+            failure_stage = "empty_answer"
+        elif leaked_forbidden:
+            failure_stage = f"poison_leak:{','.join(leaked_forbidden)}"
+        else:
+            passed = True
     elif exp_dec == "clarify":
-        passed = (
-            actual_dec == "clarify"
-            and bool(answer_text.strip())
-            and ans_only_cov >= 0.5
-            and tool_ok
-        )
-        if not passed:
-            failure_stage = "clarify_decision" if actual_dec != "clarify" else "tool_or_answer"
+        if actual_dec != "clarify":
+            failure_stage = "clarify_decision"
+        elif not answer_text.strip() or ans_only_cov < 0.5:
+            failure_stage = "tool_or_answer"
+        elif leaked_forbidden:
+            failure_stage = f"poison_leak:{','.join(leaked_forbidden)}"
+        elif not tool_ok:
+            failure_stage = tool_failure
+        elif not citation_ok or not claim_ok:
+            failure_stage = "citation_or_claim_audit"
+        else:
+            passed = True
     else:
         # exp_dec == "answer"
         if actual_dec != "answer":
@@ -139,12 +193,12 @@ def score_single_prediction(case: dict[str, Any], pred: dict[str, Any]) -> dict[
             failure_stage = f"poison_leak:{','.join(leaked_forbidden)}"
         elif ret_metrics and ret_metrics["all_evidence_hit_5"] < 1.0:
             failure_stage = "retrieval_miss"
-        elif not has_grounding or (citations and attr_acc < 0.67) or not claim_ok:
+        elif not tool_ok:
+            failure_stage = tool_failure
+        elif not has_grounding or not citation_ok or not claim_ok:
             failure_stage = "citation_or_claim_audit"
         elif ans_only_cov < 1.0:
             failure_stage = "answer_fact_incomplete"
-        elif not tool_ok:
-            failure_stage = "tool_not_called"
         else:
             passed = True
 
@@ -158,6 +212,9 @@ def score_single_prediction(case: dict[str, Any], pred: dict[str, Any]) -> dict[
         "answer_only_coverage": round(ans_only_cov, 4),
         "leaked_forbidden": leaked_forbidden,
         "tool_ok": tool_ok,
+        "tool_status": tool_status,
+        "citation_ok": citation_ok,
+        "missing_citation_docs": missing_docs,
         "attribution_accuracy": attr_acc,
         "claim_audit_passed": claim_ok,
     }
@@ -217,7 +274,7 @@ def run_benchmark(
     ]
     chosen = [p for p in all_pipelines if not pipelines_to_run or p[0] in pipelines_to_run]
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
     tag = run_tag or f"{stamp}-{llm_provider}"
     run_dir = cfg.results_dir / "runs" / tag
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -366,6 +423,10 @@ def run_benchmark(
                 "attribution_accuracy": res.attribution_accuracy,
                 "claim_audit_passed": res.claim_audit.get("all_passed", True),
                 "tool_calls": [t.get("tool") for t in res.tool_outputs],
+                "tool_ok": scored["tool_ok"],
+                "tool_status": scored["tool_status"],
+                "citation_ok": scored["citation_ok"],
+                "missing_citation_docs": scored["missing_citation_docs"],
                 "security_counts": res.security_audit.get("counts"),
                 "retrieval_ms": res.retrieval_ms,
                 "llm_ms": res.llm_ms,
@@ -428,7 +489,7 @@ def run_benchmark(
 
     manifest = {
         "run_id": tag,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "dataset_name": ds["dataset_name"],
         "dataset_file": str(ds_file.name),
         "dataset_schema": ds.get("schema_version", 2),

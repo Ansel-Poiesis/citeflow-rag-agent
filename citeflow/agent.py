@@ -25,11 +25,17 @@ from citeflow.retriever import HybridRetriever, RetrievedHit
 from citeflow.storage import TraceStore
 
 _DEFAULT_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
+    ("网约车", "同城出差原则 市内交通 垫付打车费 单日上限"),
+    ("同城出差", "同城出差原则 市内交通 垫付打车费 单日上限"),
+    ("签约", "版本形态 年度软件费 实施交付费 续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"),
+    ("年度软件费", "版本形态 年度软件费 实施交付费 含并发 QPS"),
+    ("出差", "城市分级与差旅住宿报销上限 伙食补助定额 统一安排用餐"),
+    ("GPU", "GPU 服务器推荐配置 硬件型号 数量 显存"),
+    ("跨租户", "跨租户越权访问拦截 向量库查询 检索过滤"),
     ("扩容", "版本形态 默认并发 QPS 配额 专属 QPS 弹性扩容 计费单价"),
     ("可用性", "月度服务可用性承诺 SLA 未达标抵扣赔付规则"),
     ("退费", "客户退费与增购规则 转人工触发条件 报销与财务审批权限"),
     ("全量中断", "售后工单优先级 P1 故障 首次响应 恢复目标 容器自愈 MTTR"),
-    ("签约", "续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"),
     ("审计日志", "版本能力矩阵 审计日志留存周期 软件订阅与私有化授权报价"),
     ("明文手机号", "数据密级分类 外部公有云大模型调用边界 通用知识库禁入"),
     ("住宿", "城市分级与差旅住宿报销上限 酒店限额 旺季浮动条款"),
@@ -39,25 +45,39 @@ _DEFAULT_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
 _DOC_CODE_RE = re.compile(r"\bDOC-[A-Z0-9-]+\b", re.IGNORECASE)
 
 
-def load_domain_synonyms(path: Path | str | None = None) -> list[tuple[str, str]]:
-    """Load question-side domain concept expansions from YAML (with safe built-in fallback)."""
-    cfg_path = (
-        Path(path)
-        if path is not None
-        else Path(__file__).resolve().parent.parent / "data" / "domain_synonyms.yaml"
+def _default_synonyms_candidates() -> tuple[Path, Path]:
+    pkg_dir = Path(__file__).resolve().parent
+    return (
+        pkg_dir.parent / "data" / "domain_synonyms.yaml",
+        pkg_dir / "data" / "domain_synonyms.yaml",
     )
-    if not cfg_path.exists():
+
+
+def load_domain_synonyms(
+    path: Path | str | None = None, *, query: str | None = None,
+) -> list[tuple[str, str]]:
+    """Load question-side domain concept expansions from YAML (repo data/ -> packaged citeflow/data/ -> fallback)."""
+    if path is not None:
+        cfg_path: Path | None = Path(path)
+    else:
+        cfg_path = next((p for p in _default_synonyms_candidates() if p.exists()), None)
+    if cfg_path is None or not cfg_path.exists():
         return list(_DEFAULT_CONCEPT_EXPANSIONS)
     try:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         items = raw.get("expansions") or []
         out: list[tuple[str, str]] = []
+        folded = query.casefold() if query is not None else None
         for it in items:
             if isinstance(it, dict):
+                context = it.get("with_any") or []
+                if folded is not None and context and not any(word.casefold() in folded for word in context):
+                    continue
                 trig = str(it.get("trigger") or "").strip()
                 exp = str(it.get("expansion") or "").strip()
                 if trig and exp:
                     out.append((trig, exp))
+                    out.extend((word, exp) for word in it.get("aliases", []) if word)
         return out or list(_DEFAULT_CONCEPT_EXPANSIONS)
     except Exception:
         return list(_DEFAULT_CONCEPT_EXPANSIONS)
@@ -84,18 +104,17 @@ def decompose_query_clean(
     q = str(query or "").strip()
     subqueries: list[str] = [q]
 
-    # Split compound questions on Chinese/English clause boundaries
-    parts = [p.strip() for p in re.split(r"[？?；;。]", q) if len(p.strip()) >= 8]
-    if len(parts) >= 2:
-        for p in parts[:3]:
-            if p not in subqueries:
-                subqueries.append(p)
-
-    for trigger, concept_q in load_domain_synonyms(synonyms_path):
-        if trigger in q and concept_q not in subqueries:
+    # Reserve the limited hop budget for distinct business concepts before narrative clauses.
+    folded = q.casefold()
+    for trigger, concept_q in load_domain_synonyms(synonyms_path, query=q):
+        if trigger.casefold() in folded and concept_q not in subqueries:
             subqueries.append(concept_q)
 
-    return subqueries[:3]
+    parts = [p.strip() for p in re.split(r"[？?；;。]", q) if len(p.strip()) >= 8]
+    if len(parts) >= 2:
+        subqueries.extend(dict.fromkeys(p for p in parts[:3] if p not in subqueries))
+
+    return subqueries[:4]
 
 
 @dataclass
@@ -305,7 +324,7 @@ class CiteFlowAgent:
             )
             _emit("retrieval", "v2 标题树切分 + BM25/向量 RRF 融合", ret_meta)
         else:
-            # Fair per-subquery quota merge + unified final rerank against original query
+            # A parent may rank higher on a later hop. Keep its strongest child before reranking.
             quota_per_hop = max(2, (top_k + len(subqueries) - 1) // len(subqueries))
             merged_by_parent: dict[str, RetrievedHit] = {}
             hop_logs = []
@@ -321,11 +340,7 @@ class CiteFlowAgent:
                 )
                 hop_logs.append({"hop": hop_idx, "subquery": sq, "hits": len(h_list), "latency_ms": h_meta["latency_ms"], "vector_cache_hit": h_meta.get("vector_cache_hit")})
                 rerank_ms_total += float(h_meta.get("rerank_ms") or 0.0)
-                # Guarantee minimum quota per subquery before competitive merging
-                for h in h_list[:quota_per_hop]:
-                    if h.chunk.parent_id not in merged_by_parent:
-                        merged_by_parent[h.chunk.parent_id] = h
-                for h in h_list[quota_per_hop:]:
+                for h in h_list:
                     prev = merged_by_parent.get(h.chunk.parent_id)
                     if prev is None or h.final_score > prev.final_score:
                         merged_by_parent[h.chunk.parent_id] = h
@@ -348,7 +363,7 @@ class CiteFlowAgent:
 
             _emit(
                 "retrieval",
-                "v3 多跳公平配额召回 + BGE 精排 + 父子块回溯",
+                "多路检索、重排与原文回溯",
                 {
                     "route": route_mode,
                     "hops": hop_logs,
@@ -439,7 +454,9 @@ class CiteFlowAgent:
         # Stage 6: Tool Execution (native LLM Tool Calling when live; deterministic Pydantic planner when offline)
         precomputed_tools: list[dict[str, Any]] = []
         if pipeline_mode == "v3_agent_rerank" and opts.provider == "extractive":
-            planned = plan_deterministic_tool_calls(query, clarify_overrides=clarify_overrides)
+            planned = plan_deterministic_tool_calls(
+                query, clarify_overrides=clarify_overrides, live_policy=self.live_policy,
+            )
             for tname, targs in planned:
                 out = execute_registered_tool(tname, targs, self.live_policy)
                 out["called_by"] = "deterministic_planner"

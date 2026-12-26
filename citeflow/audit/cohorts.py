@@ -25,13 +25,17 @@ _NON_ENTITY_ROW_KEYS: frozenset[str] = frozenset({
 
 
 def load_exclusive_cohorts(path: Path | str | None = None) -> list[list[str]]:
-    """Load mutually exclusive entity cohorts from data/exclusive_cohorts.yaml with safe built-in fallback."""
-    cfg_path = (
-        Path(path)
-        if path is not None
-        else Path(__file__).resolve().parent.parent.parent / "data" / "exclusive_cohorts.yaml"
-    )
-    if not cfg_path.exists():
+    """Load mutually exclusive entity cohorts from data/exclusive_cohorts.yaml (repo -> packaged -> fallback)."""
+    if path is not None:
+        cfg_path: Path | None = Path(path)
+    else:
+        pkg_dir = Path(__file__).resolve().parent.parent
+        candidates = (
+            pkg_dir.parent / "data" / "exclusive_cohorts.yaml",
+            pkg_dir / "data" / "exclusive_cohorts.yaml",
+        )
+        cfg_path = next((p for p in candidates if p.exists()), None)
+    if cfg_path is None or not cfg_path.exists():
         return [list(c) for c in _BUILTIN_COHORTS]
     try:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}

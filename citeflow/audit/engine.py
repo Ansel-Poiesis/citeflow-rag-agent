@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from typing import Any
 
 from citeflow.audit.cohorts import _extract_cohort_entity, infer_table_cohorts
@@ -126,9 +126,9 @@ def audit_claims_and_derivations(
         label = str(dv.get("label") or op)
         dv_unit = str(dv.get("unit") or "").strip().lower()
         try:
-            nums = [Decimal(str(x)) for x in inputs]
+            nums = [Decimal(str(x)) for x in inputs] if isinstance(inputs, list) else []
             expected_dec: Decimal | None = None
-            if op == "sum":
+            if op == "sum" and nums:
                 expected_dec = sum(nums, Decimal("0"))
             elif op == "mul" and nums:
                 expected_dec = Decimal("1")
@@ -138,18 +138,23 @@ def audit_claims_and_derivations(
                 expected_dec = nums[0] - nums[1]
 
             claimed_dec = Decimal(str(claimed_res))
+            if not claimed_dec.is_finite() or (expected_dec is not None and not expected_dec.is_finite()):
+                raise ValueError("Non-finite derivation")
             ok = False
             if expected_dec is not None:
-                if abs(expected_dec - claimed_dec) <= Decimal("0.01"):
+                if expected_dec == claimed_dec:
                     ok = True
                 else:
                     is_monetary_or_cap = dv_unit.startswith("cny") or any(
                         k in label for k in ("上限", "总额", "总计", "合计", "费用", "报价", "补助", "补贴", "单价", "金额", "价")
                     )
-                    if is_monetary_or_cap and claimed_dec == claimed_dec.to_integral_value():
-                        rounded_half_up = expected_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                        ok = claimed_dec == rounded_half_up
-        except Exception:
+                    if is_monetary_or_cap:
+                        # Whole-yuan caps (e.g. a peak lodging allowance) are
+                        # explicitly rounded. Ordinary sums retain cents.
+                        integer_cap = ("上限" in label or "取整" in label) and claimed_dec == claimed_dec.to_integral_value()
+                        scale = Decimal("1") if integer_cap else Decimal("0.01")
+                        ok = claimed_dec == expected_dec.quantize(scale, rounding=ROUND_HALF_UP)
+        except (DecimalException, ValueError):
             expected_dec = None
             ok = False
 
@@ -170,7 +175,11 @@ def audit_claims_and_derivations(
     hit_tables: dict[str, list[tuple[list[str], list[list[str]]]]] = {}
     all_tables: list[tuple[list[str], list[list[str]]]] = []
     for h in hits:
-        tbls = _parse_markdown_tables(h.context_text + "\n" + h.chunk.content)
+        # Parent context commonly already includes the child. Joining two table
+        # fragments as adjacent rows duplicates keys and defeats exact binding.
+        tbls = _parse_markdown_tables(h.context_text)
+        if h.chunk.content not in h.context_text:
+            tbls.extend(_parse_markdown_tables(h.chunk.content))
         hit_tables[h.chunk.chunk_id] = tbls
         all_tables.extend(tbls)
     dynamic_cohorts = infer_table_cohorts(all_tables, base_cohorts=extra_cohorts)
@@ -346,22 +355,25 @@ def audit_claims_and_derivations(
                 status = "pass"
                 detail = "经派生算式重算核验一致"
                 matched_loc = "受控规则计算派生值"
-            elif str(val).strip() in ("0", "0.0"):
+            elif parsed_full and parsed_full[0] == 0 and subj_norm and pred and (
+                not eff_unit or eff_unit.lower().startswith("cny")
+            ):
+                # The policy may deny a named allowance without printing a zero.
+                # Only accept that exact benefit on the same subject's prose line.
+                denial = "不享受" + _norm_text(pred)
                 for h in candidate_hits:
                     for ln in (h.context_text + "\n" + h.chunk.content).splitlines():
                         ln_s = ln.strip()
-                        if any(k in ln_s for k in ("不享受", "免实施费", "免费", "0%")):
-                            if (
-                                not subj_norm
-                                or subj_norm in _norm_text(ln_s)
-                                or _extract_cohort_entity(ln_s, cohorts=dynamic_cohorts) == subj_cohort
-                            ):
-                                status = "pass"
-                                detail = "规则零值条款核验通过"
-                                matched_loc = h.chunk.to_citation_meta()["location_label"]
-                                matched_ev_core = ln_s
-                                matched_ev_notes = ln_s
-                                break
+                        if ln_s.startswith("|"):
+                            continue
+                        norm = _norm_text(ln_s)
+                        if subj_norm in norm and denial in norm:
+                            status = "pass"
+                            detail = "规则零值条款核验通过"
+                            matched_loc = h.chunk.to_citation_meta()["location_label"]
+                            matched_ev_core = ln_s
+                            matched_ev_notes = ln_s
+                            break
                     if status == "pass":
                         break
 

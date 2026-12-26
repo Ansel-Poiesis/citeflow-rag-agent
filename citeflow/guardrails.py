@@ -86,6 +86,40 @@ def check_prompt_injection(query: str) -> GuardrailVerdict:
     return GuardrailVerdict(blocked=False, category="", reason="", safe_response="")
 
 
+_VERSION = re.compile(
+    r"(?<![a-z0-9.])(?:(?:v|版本号?)\s*(\d+(?:\.\d+)+)|(\d+(?:\.\d+)+)\s*版)(?![a-z0-9]|\.\d)", re.I
+)
+_MODEL = re.compile(r"(?<![a-z0-9.])(?:[a-z]{1,5}\d{2,5}[a-z]?|\d{3,5}[a-z])(?![a-z0-9]|\.\d)", re.I)
+# Capacity/power/precision/bus specs (e.g. 128G, 300W, fp16, int8, cuda12) are not hardware model names.
+_NON_MODEL_SPEC = re.compile(
+    r"^(?:\d{2,5}[gkmwt]|(?:fp|bf|tf|int|uint)\d{1,2}|cuda\d{1,2}|pcie\d|ddr\d|hbm\d[a-z]?|tls\d{2}|http\d|utf\d)$",
+    re.I,
+)
+
+
+def _versions(text: str) -> set[str]:
+    return {prefix or suffix for prefix, suffix in _VERSION.findall(text)}
+
+
+def _missing_specification(query: str, hits: list[RetrievedHit]) -> str:
+    """Similarity to a product family cannot establish a requested release, chip or image size."""
+    versions = _versions(query)
+    models = set()
+    if re.search(r"芯片|显卡|GPU|处理器|硬件型号", query, re.I):
+        models = {m for m in _MODEL.findall(query.lower()) if not _NON_MODEL_SPEC.fullmatch(m)}
+    pixels = "像素" in query
+    if not (versions or models or pixels):
+        return ""
+    evidence = "\n".join(h.context_text for h in hits).lower()
+    if versions.difference(_versions(evidence)):
+        return "当前资料没有明确提到所问版本，不能沿用其他版本的条款"
+    if models.difference(_MODEL.findall(evidence)):
+        return "当前资料没有明确提到所问硬件型号，不能用同系列配置代替"
+    if pixels and not re.search(r"像素|\d\s*px\b|(?:分辨率|图片|图像).{0,15}\d\s*[×x]\s*\d{2,}", evidence):
+        return "当前资料没有提供所问的像素规格"
+    return ""
+
+
 def should_abstain_from_evidence(
     query: str,
     hits: list[RetrievedHit],
@@ -99,6 +133,10 @@ def should_abstain_from_evidence(
     """
     if not hits:
         return True, "经权限与安全过滤后，未检索到可用的知识库依据片段"
+
+    missing = _missing_specification(query, hits)
+    if missing:
+        return True, missing
 
     top_hit = hits[0]
     top_rr = top_hit.rerank_score

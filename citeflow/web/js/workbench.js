@@ -1,14 +1,15 @@
 /** View 1: Live Decision Workbench, SSE 5-Stage Progress Rail, 4-Stage Latency Bar & Citation Cell Review Desk. */
 
+import { askForInputs, showWorksheet, renderAnswer } from "./worksheet.js";
 import { apiFetch, streamQuerySSE } from "./api.js";
 import { claimStatusBadge, cleanDisp, esc, showNotice, state } from "./state.js";
 
 const STAGE_DEFS = [
   { id: "guardrail", label: "安全校验", types: ["guardrail_pass", "guardrail_block"] },
-  { id: "retrieve", label: "多跳检索精排", types: ["query_rewrite", "retrieval"] },
+  { id: "retrieve", label: "检索精排", types: ["query_rewrite", "retrieval"] },
   { id: "security", label: "证据隔离", types: ["evidence_security", "pii_redaction"] },
   { id: "tool_gen", label: "规则与生成", types: ["tool_call", "abstain"] },
-  { id: "audit", label: "单元格审计", types: ["claim_audit", "version_conflict_block"] },
+  { id: "audit", label: "逐项核验", types: ["claim_audit", "version_conflict_block"] },
 ];
 
 function renderStageRail(steps, isRunning = false, finalDecision = null) {
@@ -39,7 +40,7 @@ function renderStageRail(steps, isRunning = false, finalDecision = null) {
       meta = "推进中";
       runningAssigned = true;
     } else if (!isRunning && finalDecision) {
-      meta = "跳过";
+      meta = "无记录";
     }
     return `
       <div class="stage-node ${cls}">
@@ -78,37 +79,39 @@ function renderSteps(steps) {
 export function renderCellReviewDesk(claim, idx) {
   const badgeEl = document.getElementById("cellDeskBadge");
   const bodyEl = document.getElementById("cellDeskBody");
+  document.getElementById("cellDeskPanel").hidden = !claim;
   if (!claim) {
-    badgeEl.textContent = "点选左侧逐事实条目定位原表单元格";
+    badgeEl.textContent = "";
     bodyEl.innerHTML = `<div class="muted-copy">当前决策未产生结构化逐事实条目。</div>`;
     return;
   }
 
   const ct = claim.cell_trace;
-  badgeEl.textContent = `条目 #${idx + 1} ${String(claim.evidence_loc || "").replace(/\s*\u00b7\s*/g, " / ")}`.trim();
+  badgeEl.textContent = `第 ${idx + 1} 项 ${String(claim.evidence_loc || "").replace(/\s*\u00b7\s*/g, " / ")}`.trim();
 
   let matrixHtml = "";
   if (ct && Array.isArray(ct.headers) && Array.isArray(ct.rows) && ct.rows.length) {
+    const contextColumn = col => ct.target_col != null && col !== 0 &&
+      col !== ct.target_col && col !== ct.actual_col;
     matrixHtml = `
       <div class="cell-desk-meta">
-        <span class="badge badge-teal">${esc(ct.doc_name || "来源表格")}</span>
-        ${ct.target_cell ? `<span class="badge badge-pass">目标单元格：${esc(ct.target_row_label)} / ${esc(ct.target_col_label)} = ${esc(ct.target_cell)}</span>` : ""}
+        ${ct.target_cell ? `<span class="badge badge-pass">原表　${esc(ct.target_row_label)} / ${esc(ct.target_col_label)}　${esc(ct.target_cell)}</span>` : ""}
         ${ct.actual_cell && (ct.actual_row !== ct.target_row || ct.actual_col !== ct.target_col)
-          ? `<span class="badge badge-block">错引位置：${esc(ct.actual_row_label)} / ${esc(ct.actual_col_label)} = ${esc(ct.actual_cell)}</span>`
+          ? `<span class="badge badge-block">错引　${esc(ct.actual_row_label)} / ${esc(ct.actual_col_label)}　${esc(ct.actual_cell)}</span>`
           : ""}
       </div>
-      <div class="matrix-wrap no-scrollbar">
+      <div class="matrix-wrap no-scrollbar" tabindex="0" role="region" aria-label="原表摘录，可用方向键横向阅读">
         <table class="matrix-table">
           <thead>
-            <tr>${ct.headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr>
+            <tr>${ct.headers.map((h, i) => `<th scope="col" class="${contextColumn(i) ? "context-col" : ""}">${esc(h)}</th>`).join("")}</tr>
           </thead>
           <tbody>
             ${ct.rows.map((row, rIdx) => `
               <tr>
                 ${row.map((cell, cIdx) => {
-                  let cls = "";
-                  if (rIdx === ct.target_row && cIdx === ct.target_col) cls = "cell-target";
-                  else if (rIdx === ct.actual_row && cIdx === ct.actual_col) cls = "cell-conflict";
+                  let cls = contextColumn(cIdx) ? "context-col" : "";
+                  if ((ct.row_indices?.[rIdx] ?? rIdx) === ct.target_row && cIdx === ct.target_col) cls = "cell-target";
+                  else if ((ct.row_indices?.[rIdx] ?? rIdx) === ct.actual_row && cIdx === ct.actual_col) cls = "cell-conflict";
                   return `<td class="${cls}">${esc(cell)}</td>`;
                 }).join("")}
               </tr>
@@ -116,17 +119,10 @@ export function renderCellReviewDesk(claim, idx) {
           </tbody>
         </table>
       </div>
+      ${ct.headers.some((_, i) => contextColumn(i)) ? '<button id="showColumns" type="button" aria-expanded="false">展开其他列</button>' : ""}
     `;
   } else {
-    matrixHtml = `
-      <div class="cite-item">
-        <div class="cite-head">
-          <strong>原文条款定位</strong>
-          ${claimStatusBadge(claim.status)}
-        </div>
-        <div class="claim-detail">${esc(claim.detail || "该声明来源于正文条款或受控工具派生算式")}</div>
-      </div>
-    `;
+    matrixHtml = `<p class="claim-detail">${cleanDisp(claim.detail || "该项来自正文或规则计算")}</p>`;
   }
 
   const flagsHtml = (claim.risk_flags || []).length
@@ -135,129 +131,139 @@ export function renderCellReviewDesk(claim, idx) {
       </div>`
     : "";
 
-  const suggestedFix = (ct && ct.target_cell) ? ct.target_cell : "";
+  const suggestedFix = claim.status !== "pass" && ct?.target_cell ? ct.target_cell : "";
+  const traceId = state.lastTraceId;
   bodyEl.innerHTML = `
     <div style="margin-bottom:12px;">
-      <div class="claim-top" style="margin-bottom:6px;">
-        <strong>${esc(claim.subject || "声明")} / ${esc(claim.predicate || "字段")} = ${esc(claim.value)} ${esc(claim.unit || "")}</strong>
+      <div class="claim-top">
+        <strong>${claimText(claim)}</strong>
         ${claimStatusBadge(claim.status)}
       </div>
-      <div class="claim-detail">${cleanDisp(claim.detail || "")}</div>
+
       ${flagsHtml}
     </div>
     ${matrixHtml}
+    <div class="bar-group" id="reviewNav">
+      <button type="button" id="returnClaim">回到核验项</button>
+      <button type="button" id="adjacentClaim">下一项 →</button>
+    </div>
     <div class="review-editor">
       <div class="form-row">
         <div class="field">
-          <label for="deskCorrectedVal">更正后的权威值（如需纠偏）</label>
+          <label for="deskCorrectedVal">更正值</label>
           <input id="deskCorrectedVal" type="text" value="${esc(suggestedFix)}" placeholder="例如 120,000 元/年" />
         </div>
         <div class="field">
           <label for="deskReviewNote">复核备注</label>
-          <input id="deskReviewNote" type="text" placeholder="记录采信或驳回理由，将沉淀为回归用例" />
+          <input id="deskReviewNote" type="text" placeholder="填写采信或驳回的理由" />
         </div>
       </div>
       <div class="bar-group">
-        <button class="btn-primary btn-compact" data-res="approved">采信通过</button>
-        <button class="btn-compact" data-res="corrected">采纳更正值</button>
-        <button class="btn-danger btn-compact" data-res="rejected">驳回该结论</button>
-        <button class="btn-compact" data-res="needs_policy_update">标记制度待修订</button>
+        <button class="btn-primary btn-compact" data-res="approved">采信</button>
+        <button class="btn-compact" data-res="corrected">提交更正</button>
+        <button class="btn-danger btn-compact" data-res="rejected">驳回</button>
+        <button class="btn-compact" data-res="needs_policy_update">制度待修订</button>
       </div>
-      <div class="notice" id="deskReviewNotice"></div>
+      <div class="notice" id="deskReviewNotice" role="status"></div>
     </div>
   `;
 
-  bodyEl.querySelectorAll("button[data-res]").forEach((btn) => {
+  const table = bodyEl.querySelector(".matrix-wrap");
+  const expand = bodyEl.querySelector("#showColumns");
+  if (expand) expand.onclick = () => {
+    const full = table.classList.toggle("expanded");
+    expand.setAttribute("aria-expanded", String(full));
+    expand.textContent = full ? "只看核验列" : "展开其他列";
+    table.scrollLeft = 0;
+  };
+  const marked = table?.querySelector(".cell-target");
+  if (marked) {
+    table.scrollLeft = Math.max(0, marked.getBoundingClientRect().left - table.getBoundingClientRect().left
+      - (table.clientWidth - marked.offsetWidth) / 2);
+  }
+  const rows = document.querySelectorAll(".btn-inspect-claim");
+  document.getElementById("returnClaim").onclick = () => {
+    rows[idx].focus({preventScroll: true});
+    rows[idx].scrollIntoView({block: "center"});
+  };
+  const next = document.getElementById("adjacentClaim");
+  next.hidden = rows.length < 2;
+  if (idx === rows.length - 1) next.textContent = "回到第一项";
+  next.onclick = () => rows[(idx + 1) % rows.length].click();
+
+  const buttons = bodyEl.querySelectorAll("button[data-res]");
+  const field = document.getElementById("deskCorrectedVal");
+  const note = document.getElementById("deskReviewNote");
+  const notify = (msg, failed) => {
+    if (field.isConnected && traceId === state.lastTraceId) showNotice("deskReviewNotice", msg, failed);
+  };
+  buttons.forEach(btn => {
     btn.onclick = async () => {
-      if (!state.lastTraceId) {
-        showNotice("deskReviewNotice", "当前查询未写入轨迹编号，无法提交复核。", true);
-        return;
+      if (!traceId || state.lastTraceId !== traceId) return notify("当前回答没有可关联的记录。", true);
+      const corrected = btn.dataset.res === "corrected";
+      if (corrected && !field.value.trim()) {
+        field.focus();
+        return notify("请填写更正值。", true);
       }
-      const resp = await apiFetch("/api/reviews", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          trace_id: state.lastTraceId,
-          claim_index: idx,
-          original_verdict: claim.status || "needs_review",
-          resolution: btn.dataset.res,
-          corrected_value: document.getElementById("deskCorrectedVal").value.trim(),
-          note: document.getElementById("deskReviewNote").value.trim(),
-        }),
-      });
-      if (resp.ok) {
+      const controls = [...buttons, field, note, next, ...rows];
+      controls.forEach(el => el.disabled = true);
+      try {
+        const resp = await apiFetch("/api/reviews", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            trace_id: traceId, claim_index: idx, original_verdict: claim.status || "needs_review",
+            resolution: btn.dataset.res, corrected_value: corrected ? field.value.trim() : "", note: note.value.trim(),
+          }),
+        });
         const out = await resp.json();
-        showNotice("deskReviewNotice", `已登记复核记录 #${out.review_id}，可在人工复核队列导出为 YAML 回归用例。`, false);
-      } else {
-        const err = await resp.json().catch(() => ({}));
-        showNotice("deskReviewNotice", "提交失败：" + (err.detail || resp.status), true);
+        if (!resp.ok) return notify("提交失败，" + (out.detail || resp.status), true);
+        notify(`已保存复核记录 #${out.review_id}`, false);
+      } catch {
+        notify("未收到保存回执，请先查看复核记录。", true);
+      } finally {
+        controls.forEach(el => el.disabled = false);
       }
     };
   });
 }
 
-function renderResult(res, onRerunClarify) {
+function claimText(c) {
+  const units = {"CNY/year":"元/年", "CNY/night":"元/晚", "CNY/day":"元/天", "CNY/once":"元/次", CNY:"元"};
+  const value = typeof c.value === "number" ? c.value.toLocaleString("zh-CN", {maximumFractionDigits: 12}) : c.value;
+  const unit = c.unit === "percent" ? "%" : units[c.unit] || c.unit || "";
+  const suffix = unit && !String(value).trimEnd().endsWith(unit) ? (unit === "%" ? "%" : " " + unit) : "";
+  const label = cleanDisp(`${c.subject || "条款"} / ${c.predicate || "数值"}`);
+  const amount = cleanDisp(`${value ?? "待核对"}${suffix}`);
+  return `${label} <span class="claim-value">${amount}</span>`;
+}
+
+function renderResult(res, onRerunClarify, previous, compare) {
   state.lastResult = res;
   state.lastTraceId = res.trace_id;
   const decMap = {
-    answer: ["badge-pass", "核验通过 ANSWER"],
-    clarify: ["badge-review", "缺参追问 CLARIFY"],
-    abstain: ["badge-review", "证据不足拒答 ABSTAIN"],
-    block: ["badge-block", "安全门禁拦截 BLOCK"],
+    answer: ["badge-teal", "已回答"], clarify: ["badge-review", "需补充条件"],
+    abstain: ["badge-review", "依据不足"], block: ["badge-block", "已拦截"],
   };
-  const [cls, lbl] = decMap[res.decision] || ["badge-neutral", res.decision];
+  const [cls, lbl] = decMap[res.decision] || ["badge-neutral", "未确认"];
   const ca = res.claim_audit || {};
-  const verdictBadge = ca.verdict === "block"
-    ? `<span class="badge badge-block">审计裁决 BLOCK</span>`
-    : (ca.verdict === "needs_review"
-      ? `<span class="badge badge-review">审计裁决 待复核</span>`
-      : `<span class="badge badge-pass">审计裁决 PASS</span>`);
-
+  let verdictBadge = "";
+  if (ca.verdict === "block") verdictBadge = '<span class="badge badge-block">核验冲突</span>';
+  else if (ca.verdict === "needs_review") verdictBadge = '<span class="badge badge-review">需人工复核</span>';
+  else if (ca.total_count && ca.all_passed) verdictBadge = `<span class="badge badge-pass">${ca.total_count} 项核验通过</span>`;
   renderStageRail(res.steps || [], false, res.decision);
   renderTimingStrip(res);
-
-  document.getElementById("statusStrip").innerHTML = `
-    <span class="badge ${cls}">${lbl}</span>
-    ${verdictBadge}
-    <span class="badge badge-teal">${esc(res.actual_provider)}${res.fallback_used ? " (已降级)" : ""}</span>
-    <span class="badge badge-neutral">原块归属 ${(Number(res.attribution_accuracy || 0) * 100).toFixed(0)}%</span>
-  `;
+  const strip = document.getElementById("statusStrip");
+  strip.innerHTML = `<span class="badge ${cls}">${lbl}</span>${verdictBadge}
+    <span>${res.actual_provider?.startsWith("grounded-") ? "本地" : esc(res.actual_provider)}${res.fallback_used ? " / 已降级" : ""}</span>
+    ${res.citations?.length ? `<span>${res.citations.length} 条引文</span>` : ""}`;
   renderSteps(res.steps || []);
-
-  const ansBox = document.getElementById("answerBox");
-  ansBox.className = "answer-box" + (res.decision === "block" ? " blocked" : (res.decision === "clarify" ? " clarify" : (res.abstained ? " abstained" : "")));
-  ansBox.innerHTML = cleanDisp(res.answer).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-
-  const clarBox = document.getElementById("clarifyContainer");
-  const cFields = res.clarify_fields || [];
-  if (res.decision === "clarify" && cFields.length) {
-    clarBox.innerHTML = `
-      <div class="clarify-box">
-        <h3>请补全缺少的业务前提，系统将沿用已确认参数继续核算</h3>
-        <div class="form-row" style="margin-bottom:12px;">
-          ${cFields.map((f) => `
-            <div class="field">
-              <label>${esc(f.label)}</label>
-              <input type="${typeof f.suggested === "string" && f.suggested !== "" ? "text" : "number"}" required
-                ${f.name === "travel_days" ? 'min="1" max="60"' : f.name === "covered_meal_days" ? 'min="0" max="60"' : ""}
-                data-fname="${esc(f.name)}" value="${esc(f.suggested ?? "")}" />
-            </div>
-          `).join("")}
-        </div>
-        <button class="btn-primary" id="btnContinueClarify">确认参数并继续核算</button>
-      </div>
-    `;
-    document.getElementById("btnContinueClarify").onclick = () => {
-      const ov = {};
-      for (const inp of clarBox.querySelectorAll("input[data-fname]")) {
-        if (!inp.reportValidity()) return;
-        ov[inp.dataset.fname] = inp.type === "number" ? inp.valueAsNumber : inp.value.trim();
-      }
-      onRerunClarify(ov);
-    };
-  } else {
-    clarBox.innerHTML = "";
-  }
+  document.getElementById("traceDetails").open = false;
+  document.querySelector(".feedback-bar").hidden = !res.trace_id;
+  const detailed = showWorksheet(res, previous, compare);
+  renderAnswer(res, detailed);
+  askForInputs(res, onRerunClarify);
+  if (strip.getBoundingClientRect().bottom > window.innerHeight - 180) strip.scrollIntoView({block:"start"});
 
   const caBox = document.getElementById("claimAuditContainer");
   const claimItems = ca.claims || [];
@@ -265,20 +271,20 @@ function renderResult(res, onRerunClarify) {
   if (claimItems.length || derivItems.length) {
     caBox.innerHTML = `
       <div class="section-title">
-        <span>逐事实证据与算式核验</span>
+        <span>核验明细</span>
         <span class="badge ${ca.all_passed ? "badge-pass" : "badge-block"} num">${ca.passed_count}/${ca.total_count} 通过</span>
       </div>
       <div class="claim-list">
         ${claimItems.map((c, idx) => `
           <div class="claim-row ${idx === 0 ? "selected" : ""}" data-claim-idx="${idx}">
             <div class="claim-top">
-              <div class="claim-main num"><strong>${esc(c.subject || "条款")}</strong> ${esc(c.predicate || "")} = <strong>${esc(c.value)} ${esc(c.unit || "")}</strong></div>
+              <div class="claim-main num"><strong>${claimText(c)}</strong></div>
               ${claimStatusBadge(c.status)}
             </div>
             <div class="claim-detail">${cleanDisp(c.evidence_loc || c.detail)}</div>
             <div class="claim-actions">
-              <span class="muted-copy">${c.cell_trace ? "含原表单元格坐标" : "正文或规则算式定位"}</span>
-              <button class="btn-compact btn-inspect-claim" data-idx="${idx}">在复核台打开</button>
+              <span class="muted-copy">${c.cell_trace ? "原表单元格" : "正文或规则"}</span>
+              <button class="btn-compact btn-inspect-claim" data-idx="${idx}">查看依据</button>
             </div>
           </div>
         `).join("")}
@@ -288,7 +294,7 @@ function renderResult(res, onRerunClarify) {
               <div class="claim-main">派生算式 <strong>${esc(d.label)}</strong> = <strong>${esc(d.claimed)}</strong></div>
               ${claimStatusBadge(d.status)}
             </div>
-            <div class="claim-detail">${esc(d.operation)}(${esc((d.inputs || []).join(", "))}) = ${esc(d.recomputed)}</div>
+            <div class="claim-detail">${esc((d.inputs || []).join(({mul:" × ",sum:" + ",sub:" − "})[d.operation] || ", "))} = ${esc(d.recomputed)}</div>
           </div>
         `).join("")}
       </div>
@@ -301,9 +307,14 @@ function renderResult(res, onRerunClarify) {
           el.classList.toggle("selected", Number(el.dataset.claimIdx) === idx);
         });
         renderCellReviewDesk(claimItems[idx], idx);
+        const title = document.querySelector("#cellDeskPanel h2");
+        title.focus({preventScroll:true});
+        if (title.getBoundingClientRect().top < 100 || title.getBoundingClientRect().bottom > innerHeight - 220)
+          document.getElementById("cellDeskPanel").scrollIntoView({block:"start"});
       };
     });
-    const preferIdx = Math.max(0, claimItems.findIndex((c) => c.status !== "pass" || c.cell_trace));
+    const conflictIdx = claimItems.findIndex(c => c.status !== "pass");
+    const preferIdx = conflictIdx >= 0 ? conflictIdx : Math.max(0, claimItems.findIndex(c => c.cell_trace));
     state.selectedClaimIdx = preferIdx;
     caBox.querySelectorAll(".claim-row[data-claim-idx]").forEach((el) => {
       el.classList.toggle("selected", Number(el.dataset.claimIdx) === preferIdx);
@@ -315,6 +326,7 @@ function renderResult(res, onRerunClarify) {
   }
 
   const cites = res.citations || [];
+  document.getElementById("quotes").hidden = !cites.length;
   document.getElementById("citeList").innerHTML = cites.map((c, idx) => `
     <div class="cite-item">
       <div class="cite-head">
@@ -360,6 +372,7 @@ function renderResult(res, onRerunClarify) {
   }
 
   const hits = res.hits || [];
+  document.getElementById("rankPanel").hidden = !hits.length;
   document.getElementById("hitMetaLabel").textContent = `授权召回 Top ${hits.length}`;
   if (!hits.length) {
     document.getElementById("hitsContainer").innerHTML = `<div class="muted-copy">无授权召回片段，或请求已在安全门禁阻断。</div>`;
@@ -393,101 +406,161 @@ function renderResult(res, onRerunClarify) {
   }).join("");
 }
 
-export async function runStreamingQuery(clarifyOverrides = null, onCompleted = null) {
-  const q = document.getElementById("queryInput").value.trim();
-  if (!q) return;
-  state.lastTraceId = null;
-  const btn = document.getElementById("btnRunQuery");
-  btn.disabled = true;
-  btn.textContent = "实时推理中";
-  const ansSection = document.getElementById("answerSection");
-  ansSection.hidden = false;
-  document.getElementById("stepList").innerHTML = "";
-  document.getElementById("timingStrip").innerHTML = "";
-  document.getElementById("answerBox").textContent = "正在通过 SSE 实时接收决策轨迹";
-  document.getElementById("clarifyContainer").innerHTML = "";
-  document.getElementById("claimAuditContainer").innerHTML = "";
-  document.getElementById("citeList").innerHTML = "";
+function clearResults() {
+  state.lastTraceId = state.lastResult = null;
+  for (const id of ["answerSection", "rankPanel", "cellDeskPanel", "securityAuditPanel", "quotes", "rawAnswer"])
+    document.getElementById(id).hidden = true;
+  document.querySelector(".feedback-bar").hidden = true;
+  for (const id of ["statusStrip", "cellDeskBadge", "cellDeskBody", "secEntriesBox", "hitMetaLabel", "hitsContainer",
+    "stepList", "stageRail", "timingStrip", "worksheet", "answerBox", "clarifyContainer", "claimAuditContainer", "citeList",
+    "feedbackNotice"]) document.getElementById(id).replaceChildren();
+  document.querySelector("#rawAnswer pre").replaceChildren();
+  document.getElementById("feedbackNotice").className = "notice";
+  document.getElementById("caseIntro").hidden = false;
+  document.getElementById("quotes").open = false;
+  document.querySelectorAll(".chip").forEach(b => b.setAttribute("aria-pressed", "false"));
+}
 
+export async function runStreamingQuery(clarifyOverrides = null, onCompleted = null, previous = null) {
+  const input = document.getElementById("queryInput");
+  const btn = document.getElementById("btnRunQuery");
+  if (btn.disabled) return;
+  const q = input.value.trim();
+  if (!q) {
+    input.focus();
+    return;
+  }
+  clearResults();
+  const controls = document.querySelectorAll("#view-live .chip, #view-live .seg-btn, #poisonCheck, #queryInput, #btnAuthModal, #btnRunQuery");
+  controls.forEach(el => { el.disabled = true; });
+  document.querySelectorAll(".chip").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.q === q)));
+  btn.textContent = "核验中…";
+  document.getElementById("caseIntro").hidden = true;
+  document.getElementById("answerSection").hidden = false;
+  document.getElementById("traceDetails").open = true;
+  const box = document.getElementById("answerBox");
+  box.className = "answer-box";
+  box.textContent = "正在检索依据…";
   const liveSteps = [];
   renderStageRail(liveSteps, true, null);
-
+  const showError = message => {
+    clearResults();
+    document.getElementById("caseIntro").hidden = true;
+    document.getElementById("answerSection").hidden = false;
+    document.getElementById("traceDetails").open = false;
+    box.className = "answer-box blocked";
+    box.textContent = message;
+    renderStageRail(liveSteps, false, "block");
+    renderSteps(liveSteps);
+    if (clarifyOverrides) {
+      const retry = document.createElement("button");
+      retry.textContent = "按已填条件重试";
+      retry.onclick = () => runStreamingQuery(clarifyOverrides, onCompleted);
+      document.getElementById("clarifyContainer").append(retry);
+    }
+  };
   try {
-    await streamQuerySSE(
-      {
-        query: q,
-        pipeline_mode: state.pipeline,
-        llm_provider: state.llm,
-        simulate_poison: document.getElementById("poisonCheck").checked,
-        clarify_overrides: clarifyOverrides || null,
+    await streamQuerySSE({
+      query: q, pipeline_mode: state.pipeline, llm_provider: state.llm,
+      simulate_poison: document.getElementById("poisonCheck").checked,
+      clarify_overrides: clarifyOverrides,
+    }, {
+      onHttpError: (_status, detail) => showError("请求失败，" + detail),
+      onStep: payload => {
+        liveSteps.push(payload);
+        renderStageRail(liveSteps, true, null);
+        renderSteps(liveSteps);
       },
-      {
-        onHttpError: (_status, detail) => {
-          document.getElementById("answerBox").textContent = "请求被拒绝：" + detail;
-          renderStageRail(liveSteps, false, "block");
-        },
-        onStep: (payload) => {
-          liveSteps.push(payload);
-          renderStageRail(liveSteps, true, null);
-          renderSteps(liveSteps);
-        },
-        onResult: (payload) => {
-          renderResult(payload, (ov) => runStreamingQuery(ov, onCompleted));
-          if (onCompleted) onCompleted();
-        },
-        onError: (payload) => {
-          document.getElementById("answerBox").textContent = "执行出错：" + payload.detail;
-          renderStageRail(liveSteps, false, "block");
-        },
-      }
-    );
+      onResult: payload => {
+        renderResult(payload,
+          ov => runStreamingQuery({...clarifyOverrides, ...ov}, onCompleted), previous,
+          (query, compareTo) => {
+            input.value = query;
+            runStreamingQuery(null, onCompleted, compareTo);
+          });
+        onCompleted?.();
+      },
+      onError: payload => showError("执行出错，" + payload.detail),
+    });
+  } catch (err) {
+    showError("无法读取决策结果，" + err.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "执行实时决策";
+    controls.forEach(el => { el.disabled = false; });
+    btn.textContent = "开始核验";
   }
 }
 
 export function initWorkbench(onSystemRefresh) {
-  document.querySelectorAll("#pipelineSeg .seg-btn").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#pipelineSeg .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.pipeline = btn.dataset.mode;
-    };
-  });
-  document.querySelectorAll("#llmSeg .seg-btn").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#llmSeg .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.llm = btn.dataset.llm;
-    };
-  });
-  document.getElementById("poisonCheck").onchange = (e) => {
-    document.getElementById("poisonLabel").classList.toggle("on", e.target.checked);
+  for (const key of ["pipeline", "llm"]) {
+    const buttons = document.querySelectorAll("#" + key + "Seg .seg-btn");
+    for (const btn of buttons) {
+      btn.setAttribute("aria-pressed", String(btn.classList.contains("active")));
+      btn.onclick = () => {
+        if (btn.classList.contains("active")) return;
+        clearResults();
+        buttons.forEach(b => {
+          b.classList.toggle("active", b === btn);
+          b.setAttribute("aria-pressed", String(b === btn));
+        });
+        state[key] = btn.dataset[key === "pipeline" ? "mode" : "llm"];
+      };
+    }
+  }
+  const check = document.getElementById("poisonCheck");
+  check.onchange = () => {
+    clearResults();
+    document.getElementById("poisonLabel").classList.toggle("on", check.checked);
   };
-  document.querySelectorAll(".chip").forEach((chip) => {
+  const input = document.getElementById("queryInput");
+  input.oninput = () => {
+    const strip = document.getElementById("statusStrip");
+    let hint = strip.querySelector(".stale-hint");
+    const dirty = !document.getElementById("answerSection").hidden
+      && Boolean(state.lastResult)
+      && input.value.trim() !== String(state.lastResult.query || "").trim();
+    if (dirty) {
+      if (!hint) {
+        hint = document.createElement("span");
+        hint.className = "badge badge-review stale-hint";
+        hint.textContent = "问题已修改，点击开始核验刷新";
+        strip.append(hint);
+      }
+    } else if (hint) {
+      hint.remove();
+    }
+  };
+  input.onkeydown = e => {
+    if (e.key === "Enter" && e.ctrlKey && !e.isComposing) {
+      e.preventDefault();
+      runStreamingQuery(null, onSystemRefresh);
+    }
+  };
+  document.querySelectorAll(".chip").forEach(chip => {
     chip.onclick = () => {
-      document.getElementById("queryInput").value = chip.dataset.q;
-      const pChk = document.getElementById("poisonCheck");
-      pChk.checked = chip.dataset.poison === "1";
-      document.getElementById("poisonLabel").classList.toggle("on", pChk.checked);
+      input.value = chip.dataset.q;
+      check.checked = chip.dataset.poison === "1";
+      document.getElementById("poisonLabel").classList.toggle("on", check.checked);
       runStreamingQuery(null, onSystemRefresh);
     };
   });
+  document.getElementById("startPricing").onclick = () => document.querySelector('.chip[data-q*="70 QPS"]').click();
   document.getElementById("btnRunQuery").onclick = () => runStreamingQuery(null, onSystemRefresh);
-
-  document.querySelectorAll(".btn-fb").forEach((btn) => {
+  const feedback = document.querySelectorAll(".btn-fb");
+  feedback.forEach(btn => {
     btn.onclick = async () => {
-      if (!state.lastTraceId) return;
-      const resp = await apiFetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ trace_id: state.lastTraceId, label: btn.dataset.label }),
-      });
-      if (resp.ok) {
-        const orig = btn.textContent;
-        btn.textContent = "已记录";
-        setTimeout(() => { btn.textContent = orig; }, 1100);
+      const id = state.lastTraceId;
+      if (!id) return;
+      feedback.forEach(b => b.disabled = true);
+      try {
+        const resp = await apiFetch("/api/feedback", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({trace_id: id, label: btn.dataset.label}),
+        });
+        if (state.lastTraceId === id) showNotice("feedbackNotice", resp.ok ? "已记录反馈" : "未能保存反馈", !resp.ok);
+      } catch {
+        if (state.lastTraceId === id) showNotice("feedbackNotice", "未收到反馈回执", true);
+      } finally {
+        feedback.forEach(b => b.disabled = false);
       }
     };
   });

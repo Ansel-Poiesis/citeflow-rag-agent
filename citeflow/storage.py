@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,6 +25,59 @@ VALID_REVIEW_RESOLUTIONS: frozenset[str] = frozenset({
 
 class SchemaVersionError(RuntimeError):
     """Raised when the SQLite database schema version is newer or incompatible."""
+
+
+_QPS_SUBJECT = "专属 QPS 弹性扩容"
+_QPS_FEE = "扩容年度增量费用"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _verified_expansion(row: sqlite3.Row, audit: dict[str, Any]) -> dict[str, Any] | None:
+    """Recognize the audited single-expansion receipt, independent of today's price."""
+    if (
+        row["decision"] != "answer" or row["blocked"] or row["abstained"]
+        or row["claim_audit_passed"] != 1 or audit.get("all_passed") is not True
+        or audit.get("verdict") != "pass" or audit.get("failed_items") or audit.get("review_items")
+    ):
+        return None
+
+    claims, derivations = audit.get("claims"), audit.get("derivations")
+    if not isinstance(claims, list) or not isinstance(derivations, list) or len(derivations) != 1:
+        return None
+    checks = len(claims) + len(derivations)
+    if audit.get("total_count", checks) != checks or audit.get("passed_count", checks) != checks:
+        return None
+    if not all(isinstance(item, dict) and item.get("status") == "pass" for item in claims + derivations):
+        return None
+    prices = [c for c in claims if c.get("subject") == _QPS_SUBJECT and c.get("predicate") == "单价"]
+    bases = [c for c in claims if c.get("predicate") == "默认并发 QPS"]
+    if len(prices) != 1 or prices[0].get("unit") != "CNY/year" or len(bases) != 1:
+        return None
+    base = bases[0]
+    if base.get("subject") != "企业专享版" or base.get("unit") != "QPS":
+        return None
+
+    fee = derivations[0]
+    inputs = fee.get("inputs")
+    if fee.get("label") != _QPS_FEE or fee.get("operation") != "mul" or fee.get("unit", "CNY/year") != "CNY/year":
+        return None
+    if not isinstance(inputs, list) or len(inputs) != 2:
+        return None
+    packs, price = inputs
+    claimed, recomputed = fee.get("claimed"), fee.get("recomputed")
+    # Audit stores recomputed amounts as floats. Reject booleans and unsafe JS integers.
+    values = (base.get("value"), prices[0].get("value"), packs, price, claimed, recomputed)
+    if not all(type(v) in (int, float) and 0 <= v <= 2**53 - 1 and v == int(v) for v in values):
+        return None
+    if price <= 0 or price != prices[0]["value"] or packs * price != claimed or claimed != recomputed:
+        return None
+    return {
+        "id": row["id"], "created_at": row["created_at"], "packs": int(packs),
+        "unit_price": int(price), "annual_extra_cny": int(claimed),
+    }
 
 
 SCHEMA_SQL = """
@@ -164,7 +217,7 @@ class TraceStore:
             return int(row["value"]) if row else 0
 
     def log_trace(self, payload: dict[str, Any], tenant_id: str = "default") -> int:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = _utc_now_iso()
         hits = payload.get("hits") or []
         top_score = payload.get("top_score")
         if top_score is None and hits:
@@ -224,6 +277,51 @@ class TraceStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def quote_history(self, tenant_id: str) -> dict[str, Any]:
+        """Scan tenant QPS-expansion receipts without loading queries, answers or retrieved documents."""
+        rows = []
+        skipped = 0
+        # Pre-filter in SQLite (matching both UTF-8 and ASCII-escaped JSON) so unrelated traces skip JSON parsing.
+        subj_esc = json.dumps(_QPS_SUBJECT)[1:-1]
+        fee_esc = json.dumps(_QPS_FEE)[1:-1]
+        with self._connect() as conn:
+            for row in conn.execute(
+                """
+                SELECT id, created_at, decision, blocked, abstained, claim_audit_passed, claims_json
+                FROM query_traces
+                WHERE tenant_id = ?
+                  AND (claims_json LIKE ? OR claims_json LIKE ? OR claims_json LIKE ? OR claims_json LIKE ?)
+                ORDER BY created_at DESC, id DESC
+                """,
+                (tenant_id, f"%{_QPS_SUBJECT}%", f"%{_QPS_FEE}%", f"%{subj_esc}%", f"%{fee_esc}%"),
+            ):
+                raw = row["claims_json"]
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    audit = json.loads(raw)
+                except (ValueError, RecursionError):
+                    if _QPS_FEE in raw or _QPS_SUBJECT in raw:
+                        skipped += 1
+                    continue
+                if not isinstance(audit, dict):
+                    continue
+                claims, derivations = audit.get("claims"), audit.get("derivations")
+                has_price = isinstance(claims, list) and any(
+                    isinstance(c, dict) and c.get("subject") == _QPS_SUBJECT for c in claims
+                )
+                has_fee = isinstance(derivations, list) and any(
+                    isinstance(d, dict) and d.get("label") == _QPS_FEE for d in derivations
+                )
+                if not (has_price or has_fee):
+                    continue
+                quote = _verified_expansion(row, audit)
+                if quote is None:
+                    skipped += 1
+                else:
+                    rows.append(quote)
+        return {"rows": rows, "skipped": skipped}
+
     def add_feedback(
         self,
         trace_id: int,
@@ -234,7 +332,7 @@ class TraceStore:
         allowed = {"good", "retrieval_miss", "hallucination", "wrong_abstain", "wrong_clarify", "formatting"}
         if label not in allowed:
             raise ValueError(f"Invalid feedback label: {label}")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = _utc_now_iso()
         with self._connect() as conn:
             if tenant_id is not None:
                 owner = conn.execute(
@@ -267,7 +365,7 @@ class TraceStore:
             )
         if claim_index < 0:
             raise ValueError("claim_index must be >= 0")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = _utc_now_iso()
         with self._connect() as conn:
             owner = conn.execute(
                 "SELECT id FROM query_traces WHERE id = ? AND tenant_id = ?",

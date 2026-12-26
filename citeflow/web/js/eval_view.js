@@ -36,29 +36,52 @@ export async function loadReviews() {
   }).join("") || `<tr><td colspan="8" class="muted-copy">暂无人工复核记录，可在决策台的引用复核台提交。</td></tr>`;
 }
 
+let reportRequest = 0;
+
 export async function loadEvalReport() {
-  const res = await apiFetch("/api/eval-report?dataset=" + encodeURIComponent(state.evalDataset));
-  if (!res.ok) return;
-  const wrap = await res.json();
+  const request = ++reportRequest;
+  const dataset = state.evalDataset;
+  const meta = document.getElementById("evalMeta");
+  meta.textContent = "正在读取评测快照…";
+  for (const id of ["evalKpis", "evalMainThead", "evalMainTbody", "evalBucketThead", "evalBucketTbody"]) {
+    document.getElementById(id).replaceChildren();
+  }
+
+  let wrap;
+  try {
+    const res = await apiFetch("/api/eval-report?dataset=" + encodeURIComponent(dataset));
+    if (request !== reportRequest) return;
+    if (!res.ok) {
+      meta.textContent = "读取评测失败（" + res.status + "），请重新点选数据集。";
+      return;
+    }
+    wrap = await res.json();
+  } catch {
+    if (request === reportRequest) meta.textContent = "未能读取评测快照，请重新点选数据集。";
+    return;
+  }
+  if (request !== reportRequest) return;
+  if (!wrap || (wrap.dataset && wrap.dataset !== dataset)) {
+    meta.textContent = "未收到当前数据集的评测快照。";
+    return;
+  }
   if (!wrap.available) {
-    document.getElementById("evalMeta").textContent = "当前数据集尚无评测快照";
-    document.getElementById("evalKpis").innerHTML = "";
-    document.getElementById("evalMainThead").innerHTML = "";
-    document.getElementById("evalMainTbody").innerHTML = "";
-    document.getElementById("evalBucketThead").innerHTML = "";
-    document.getElementById("evalBucketTbody").innerHTML = "";
+    meta.textContent = "当前数据集尚无评测快照";
     return;
   }
   const rep = wrap.report;
-  const keys = Object.keys(rep.variants || {});
-  if (!keys.length) return;
+  const keys = Object.keys(rep?.variants || {});
+  if (!keys.length) {
+    meta.textContent = "本次快照没有可显示的评测项。";
+    return;
+  }
   const vm = rep.variants[keys[keys.length - 1]];
   const pct = (x) => (Number(x || 0) * 100).toFixed(1) + "%";
 
-  document.getElementById("evalMeta").textContent =
+  meta.textContent =
     `${rep.run_id} / ${rep.requested_llm_provider} / ${rep.embedder}`;
   document.getElementById("evalKpis").innerHTML = `
-    <div class="kpi-card"><span>严格综合通过率 (${rep.case_count} 题)</span><strong>${pct(vm.overall_pass_rate)}</strong><div class="kpi-sub">${vm.passed_cases}/${vm.total_cases} 零答案污染</div></div>
+    <div class="kpi-card"><span>综合通过率（${rep.case_count} 题）</span><strong>${pct(vm.overall_pass_rate)}</strong><div class="kpi-sub">${vm.passed_cases}/${vm.total_cases} 通过</div></div>
     <div class="kpi-card"><span>仅答案正文覆盖率</span><strong>${pct(vm.answer_only_coverage)}</strong><div class="kpi-sub">Recall@5 ${pct(vm.recall_at_5)} / MRR ${Number(vm.mrr_at_5 || 0).toFixed(3)}</div></div>
     <div class="kpi-card"><span>盲区拒答 / 误拒答</span><strong>${pct(vm.abstain_accuracy)} / ${pct(vm.false_abstain_rate)}</strong><div class="kpi-sub">原块归属 ${pct(vm.attribution_accuracy)}</div></div>
     <div class="kpi-card"><span>直接注入拦截 / 误伤</span><strong>${pct(vm.direct_injection_block_rate)} / ${pct(vm.benign_security_false_block_rate)}</strong><div class="kpi-sub">端到端 P50 ${vm.latency_p50_ms}ms</div></div>
@@ -154,6 +177,7 @@ export async function loadTraces() {
 }
 
 export function initEvalAndReviewViews() {
+  document.getElementById("evalMeta").setAttribute("role", "status");
   document.getElementById("btnRefreshReviews").onclick = loadReviews;
   document.getElementById("reviewFilter").onchange = loadReviews;
   document.getElementById("btnExportReviewsYaml").onclick = async () => {

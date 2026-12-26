@@ -98,6 +98,7 @@ data: {}
 | `POST` | `/api/feedback` | 普通用户 | 给指定 `trace_id` 打标签（`good`/`retrieval_miss`/`hallucination`/`wrong_abstain`/`wrong_clarify`） |
 | `GET` | `/api/traces?limit=15` | 普通用户 | 列出当前租户近期审计轨迹（上限 50） |
 | `GET` | `/api/traces/{trace_id}/export-mri` | 普通用户 | 导出脱敏后的 `OpenAI Chat + _chaos` JSONL，可直接喂给 `ContextMRI scan` |
+| `GET` | `/api/quote-history` | 管理员 + 可见报价政策 | 只读返回当前租户已通过核验、可独立复算的企业版 QPS 扩容历史回执（`rows` 仅含编号/时间/包数/原包价/扩容年费，不含原始问句与原文；`skipped` 统计未纳入条目） |
 | `POST` | `/api/reviews` | 普通用户 | 提交逐条声明的人工复核结论（`approved`/`corrected`/`rejected`/`needs_policy_update`） |
 | `GET` | `/api/reviews?limit=50&resolution=` | 普通用户 | 查询人工复核队列 |
 | `GET` | `/api/reviews/export-yaml` | 普通用户 | 导出复核沉淀的黄金回归测试集 YAML |
@@ -111,7 +112,7 @@ data: {}
 | --- | --- |
 | `400 Bad Request` | 空查询、无效密级/流水线、损坏的 PDF/DOCX/XLSX、无法识别的规则清单格式、内存模式下调用版本 Diff |
 | `401 Unauthorized` | 零信任模式下缺失/重复 `Authorization` 头、签名无效、Token 过期 |
-| `403 Forbidden` | 非管理员调用上传/删除/规则导入/`simulate_poison`/全局评测报告 |
+| `403 Forbidden` | 非管理员调用上传/删除/规则导入/`simulate_poison`/全局评测报告/历史报价，或当前身份无可见报价政策 |
 | `404 Not Found` | 文档、版本或轨迹不存在，或属于其他租户/超出当前角色与密级（统一隐藏存在性） |
 | `409 Conflict` | Stage 8.5 响应前复验发现证据块已被并发修改或撤权 |
 | `413 Request Entity Too Large` | 上传文件超过 15 MB 上限（流式读取阶段即中止） |

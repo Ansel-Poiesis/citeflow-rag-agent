@@ -127,7 +127,12 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         return 2
     store = PersistentCorpusStore(db_path)
     reg = PolicyPackRegistry()
-    reg.load_directory(cfg.root_dir / "data" / "policy_packs")
+    packs_dir = cfg.root_dir / "data" / "policy_packs"
+    if not packs_dir.exists():
+        packaged_packs = Path(__file__).resolve().parent / "data" / "policy_packs"
+        if packaged_packs.exists():
+            packs_dir = packaged_packs
+    reg.load_directory(packs_dir)
     try:
         out = store.diff_document_versions(
             args.doc_id,
@@ -209,7 +214,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
     cfg = load_config(args.root)
     corpus_db = cfg.root_dir / ".runtime" / "citeflow_corpus.db"
     reg = PolicyPackRegistry()
-    reg.load_directory(cfg.root_dir / "data" / "policy_packs")
+    packs_dir = cfg.root_dir / "data" / "policy_packs"
+    if not packs_dir.exists():
+        packaged_packs = Path(__file__).resolve().parent / "data" / "policy_packs"
+        if packaged_packs.exists():
+            packs_dir = packaged_packs
+    reg.load_directory(packs_dir)
     docs_count = 0
     if corpus_db.exists():
         docs_count = len(PersistentCorpusStore(corpus_db).list_documents())

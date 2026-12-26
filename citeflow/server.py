@@ -306,6 +306,28 @@ def create_app(
     def index() -> str:
         return web_index.read_text(encoding="utf-8")
 
+    def _scoped_live_policy(principal: AuthenticatedPrincipal) -> dict[str, Any]:
+        max_lvl_rank = LEVEL_RANK.get(principal.max_security_level, 2)
+        auth_doc_codes = {
+            ch.doc_code
+            for ch in rt["chunks_hier"]
+            if (
+                ch.tenant_id == principal.tenant_id
+                and bool(principal.roles.intersection(ch.acl_roles))
+                and LEVEL_RANK.get(ch.security_level, 4) <= max_lvl_rank
+            )
+        }
+        scoped_policy: dict[str, Any] = {}
+        raw_policy = rt["live_policy"] or {}
+        if principal.tenant_id == "default":
+            travel_pol = raw_policy.get("travel")
+            if isinstance(travel_pol, dict) and travel_pol.get("source_doc") in auth_doc_codes:
+                scoped_policy["travel"] = travel_pol
+            pricing_pol = raw_policy.get("pricing")
+            if isinstance(pricing_pol, dict) and pricing_pol.get("source_doc") in auth_doc_codes:
+                scoped_policy["pricing"] = pricing_pol
+        return scoped_policy
+
     @app.get("/api/system")
     def system_info(principal: AuthenticatedPrincipal = Depends(_resolve_principal)) -> dict[str, Any]:
         max_lvl_rank = LEVEL_RANK.get(principal.max_security_level, 2)
@@ -319,7 +341,6 @@ def create_app(
 
         auth_hier = [ch for ch in rt["chunks_hier"] if _is_chunk_authorized(ch)]
         auth_naive = [ch for ch in rt["chunks_naive"] if _is_chunk_authorized(ch)]
-        auth_doc_codes = {ch.doc_code for ch in auth_hier}
 
         docs: dict[str, dict[str, Any]] = {}
         for ch in auth_hier:
@@ -331,15 +352,7 @@ def create_app(
             if ch.is_table:
                 item["tables"] += 1
 
-        scoped_policy: dict[str, Any] = {}
-        raw_policy = rt["live_policy"] or {}
-        if principal.tenant_id == "default":
-            travel_pol = raw_policy.get("travel")
-            if isinstance(travel_pol, dict) and travel_pol.get("source_doc") in auth_doc_codes:
-                scoped_policy["travel"] = travel_pol
-            pricing_pol = raw_policy.get("pricing")
-            if isinstance(pricing_pol, dict) and pricing_pol.get("source_doc") in auth_doc_codes:
-                scoped_policy["pricing"] = pricing_pol
+        scoped_policy = _scoped_live_policy(principal)
 
         return {
             "version": "3.0",
@@ -708,6 +721,13 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "feedback_id": fid, "stats": store.summary_stats(tenant_id=principal.tenant_id)}
+
+    @app.get("/api/quote-history")
+    def get_quote_history(principal: AuthenticatedPrincipal = Depends(_resolve_principal)) -> dict[str, Any]:
+        _require_admin_in_zero_trust(principal, "查看租户历史报价")
+        if not _scoped_live_policy(principal).get("pricing"):
+            raise HTTPException(status_code=403, detail="当前身份无可见报价政策")
+        return store.quote_history(principal.tenant_id)
 
     @app.get("/api/traces")
     def get_traces(

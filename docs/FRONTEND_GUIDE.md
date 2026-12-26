@@ -8,16 +8,20 @@ CiteFlow Web 控制台采用**零构建、零外部 CDN、原生 ES Modules** �
 
 ```text
 citeflow/web/
-├─ index.html           # 语义化壳层 + 5 视图骨架 + JWT/Diff 原生 <dialog>
-├─ styles.css           # oklch 设计令牌、组件样式、SSE 阶段条、版本 Diff 与 1024px 响应断点
+├─ index.html           # 语义化壳层 + 6 视图骨架 + JWT/Diff 原生 <dialog>
+├─ styles.css           # oklch 设计令牌、组件样式、SSE 阶段条、版本 Diff 与多档响应断点
+├─ quotes.css           # 报价沙盘与调价复核专用样式（复用主站令牌，支持离线独立携带）
 └─ js/
    ├─ state.js          # 共享状态单例、XSS 转义 esc()、cleanDisp() 与状态徽标助手
-   ├─ api.js            # sessionStorage Bearer JWT 注入、apiFetch() 与 POST SSE 流消费器
+   ├─ api.js            # sessionStorage Bearer JWT 注入、apiFetch() 与 POST SSE 流消费器（含断流检测）
+   ├─ worksheet.js      # 视图 1 核算收据、参数追问表单与回答摘要折叠
    ├─ workbench.js      # 视图 1：实时 SSE 五阶段进度条、四段耗时条、CLARIFY 交互与引用复核台
-   ├─ docs_view.js      # 视图 2：文档 CRUD、上传/粘贴入库、版本历史与条款 Diff 弹窗
-   ├─ policies_view.js  # 视图 4：声明式规则包清单、缺参演练与 DriftRadar invariants.v1 热导入
-   ├─ eval_view.js      # 视图 3 & 5：HITL 复核队列、YAML 导出、双数据集战报与 ContextMRI 导出
-   └─ app.js            # 启动引导、顶栏遥测（含缓存命中计数）、JWT 弹窗与视图路由
+   ├─ quote_math.js     # 视图 2 纯算式引擎（与 Python 计价工具通过 check_quote_math.py 全组合对账）
+   ├─ quotes.js         # 视图 2：报价沙盘、SVG 阶梯计费图、三版本比价、历史调价复核与 CSV 导出
+   ├─ docs_view.js      # 视图 3：文档 CRUD、上传/粘贴入库、版本历史与条款 Diff 弹窗
+   ├─ policies_view.js  # 视图 5：声明式规则包清单、缺参演练与 DriftRadar invariants.v1 热导入
+   ├─ eval_view.js      # 视图 4 & 6：HITL 复核队列、YAML 导出、双数据集战报（防竞态乱序）与 ContextMRI 导出
+   └─ app.js            # 启动引导、顶栏遥测（含缓存命中计数）、JWT 弹窗与 6 视图路由
 ```
 
 > **Windows 静态资源 MIME 保护**：[server.py](../citeflow/server.py) 显式注册了 `mimetypes.add_type("application/javascript", ".js")` 与 `text/css`，防止某些 Windows 注册表把 `.js` 错发为 `text/plain` 导致原生 ESM 拒载。
@@ -68,6 +72,7 @@ citeflow/web/
     ["标准版", "48,000 元/年", "12,000 元/次"],
     ["企业专享版", "120,000 元/年", "30,000 元/次"]
   ],
+  "row_indices": [0, 1],
   "target_row": 1,
   "target_col": 1,
   "target_row_label": "企业专享版",
@@ -78,8 +83,8 @@ citeflow/web/
   "actual_cell": "120,000 元/年"
 }
 ```
-- `rIdx === target_row && cIdx === target_col` → 绿色权威高亮（`.cell-target`）
-- `rIdx === actual_row && cIdx === actual_col` 且与目标不一致 → 红色错引冲突高亮（`.cell-conflict`）
+- `(ct.row_indices?.[rIdx] ?? rIdx) === target_row && cIdx === target_col` → 绿色权威高亮（`.cell-target`），长表截断后仍按原始行坐标对齐
+- `(ct.row_indices?.[rIdx] ?? rIdx) === actual_row && cIdx === actual_col` 且与目标不一致 → 红色错引冲突高亮（`.cell-conflict`）
 - 复核台底部直接向 `POST /api/reviews` 提交 `approved / corrected / rejected / needs_policy_update`，无需跳转页面。
 
 ### 3. 文档版本 Diff 弹窗（`docs_view.js`）

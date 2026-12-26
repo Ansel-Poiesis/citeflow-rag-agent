@@ -50,4 +50,4 @@ citeflow = "citeflow.cli:main"
 include = ["citeflow*"]
 
 [tool.setuptools.package-data]
-citeflow = ["web/*.html", "web/*.css", "web/js/*.js"]
+citeflow = ["web/*.html", "web/*.css", "web/js/*.js", "data/*.yaml", "data/policy_packs/*.yaml"]

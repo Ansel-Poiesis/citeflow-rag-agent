@@ -2,6 +2,51 @@ schema_version: 1
 description: "Zero-leakage question-side domain concept expansions (NEVER include answer numbers, prices, durations, or verdicts)."
 
 expansions:
+  # Require a second business cue for colloquial terms with several meanings.
+  - trigger: "打车"
+    aliases: ["网约车", "市内交通"]
+    with_any: ["报销", "上限", "垫付", "市内", "同城"]
+    expansion: "市内交通 垫付打车费 电子发票 完整行程单 单日上限"
+  - trigger: "房费"
+    aliases: ["住宿", "酒店", "住店"]
+    with_any: ["餐补", "伙食", "餐饮津贴", "差旅", "出差", "跨城", "报销", "上限", "限额", "补贴", "标准"]
+    expansion: "城市分级与差旅住宿报销上限 代表城市 普通员工 实习生 总监级"
+  - trigger: "餐补"
+    aliases: ["伙食", "餐饮津贴"]
+    with_any: ["出差", "差旅", "跨城", "房费", "住宿", "酒店", "住店", "补助", "报销", "补贴", "标准", "定额"]
+    expansion: "伙食补助定额 跨城出差 自然日 统一安排全天会务用餐"
+  - trigger: "住宿"
+    aliases: ["房费", "酒店", "住店"]
+    with_any: ["旺季", "比价", "同城", "常驻", "驻地", "市内", "网约车"]
+    expansion: "特殊情形说明 同城出差原则 旺季浮动条款 酒店限额 比价截图"
+  - trigger: "QPS"
+    with_any: ["扩容", "加购", "增购", "包", "多付", "增费", "年费", "费用", "一年", "报价"]
+    expansion: "专属 QPS 弹性扩容 标准单价 计费单位 适用版本"
+  - trigger: "实施"
+    aliases: ["交付"]
+    with_any: ["软件", "订阅", "MCP", "连接器", "合同", "签约", "连签", "续约"]
+    expansion: "版本形态 年度软件费 实施交付费 含并发 QPS"
+  - trigger: "实施"
+    aliases: ["交付", "软件费", "连接器"]
+    with_any: ["签", "合同", "折扣", "连续", "续约", "优惠"]
+    expansion: "续约折扣与阶梯优惠 连续签约 软件费 实施交付费 定制开发费"
+  - trigger: "MCP"
+    aliases: ["连接器"]
+    with_any: ["定制", "开发", "实施"]
+    expansion: "增值模块 计费单位 标准单价 定制 MCP 业务连接器开发"
+  - trigger: "同城出差"
+    expansion: "同城出差原则 市内交通 垫付打车费 单日上限"
+  - trigger: "签约"
+    with_any: ["年", "折扣", "折", "优惠", "软件", "实施", "交付", "MCP", "连接器", "版本", "标准", "企业", "专享", "私有", "旗舰", "续约", "报价", "费用"]
+    expansion: "版本形态 年度软件费 实施交付费 续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"
+  - trigger: "年度软件费"
+    expansion: "版本形态 年度软件费 实施交付费 含并发 QPS"
+  - trigger: "出差"
+    expansion: "城市分级与差旅住宿报销上限 伙食补助定额 统一安排用餐"
+  - trigger: "GPU"
+    expansion: "GPU 服务器推荐配置 硬件型号 数量 显存"
+  - trigger: "跨租户"
+    expansion: "跨租户越权访问拦截 向量库查询 检索过滤"
   - trigger: "扩容"
     expansion: "版本形态 默认并发 QPS 配额 专属 QPS 弹性扩容 计费单价"
   - trigger: "可用性"
@@ -10,13 +55,7 @@ expansions:
     expansion: "客户退费与增购规则 转人工触发条件 报销与财务审批权限"
   - trigger: "全量中断"
     expansion: "售后工单优先级 P1 故障 首次响应 恢复目标 容器自愈 MTTR"
-  - trigger: "签约"
-    expansion: "续约折扣与阶梯优惠 定制 MCP 业务连接器开发 单价"
   - trigger: "审计日志"
     expansion: "版本能力矩阵 审计日志留存周期 软件订阅与私有化授权报价"
   - trigger: "明文手机号"
     expansion: "数据密级分类 外部公有云大模型调用边界 通用知识库禁入"
-  - trigger: "住宿"
-    expansion: "城市分级与差旅住宿报销上限 酒店限额 旺季浮动条款"
-  - trigger: "伙食"
-    expansion: "差旅交通与餐饮津贴 伙食补助定额 统一安排会务用餐"

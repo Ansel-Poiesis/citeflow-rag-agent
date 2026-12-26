@@ -215,6 +215,14 @@ def _predicate_compatible_with_cell(
     return True
 
 
+def _table_cells(line: str) -> list[str]:
+    """Undo the ingestion layer's escaped pipes without dropping empty edge cells."""
+    parts = re.split(r"(?<!\\)\|", line.removeprefix("|"))
+    if len(parts) > 1 and parts[-1] == "":
+        parts.pop()
+    return [part.strip().replace(r"\|", "|") for part in parts]
+
+
 def _parse_markdown_tables(text: str) -> list[tuple[list[str], list[list[str]]]]:
     """Extract (headers, data_rows) matrices from Markdown tables inside a chunk."""
     lines = [ln.strip() for ln in text.splitlines()]
@@ -222,11 +230,11 @@ def _parse_markdown_tables(text: str) -> list[tuple[list[str], list[list[str]]]]
     i = 0
     while i < len(lines) - 2:
         if lines[i].startswith("|") and re.match(r"^\|[\s:| -]+\|$", lines[i + 1]):
-            headers = [c.strip() for c in lines[i].strip("|").split("|")]
+            headers = _table_cells(lines[i])
             rows: list[list[str]] = []
             j = i + 2
             while j < len(lines) and lines[j].startswith("|"):
-                rows.append([c.strip() for c in lines[j].strip("|").split("|")])
+                rows.append(_table_cells(lines[j]))
                 j += 1
             if headers and rows:
                 tables.append((headers, rows))
@@ -258,8 +266,13 @@ def _build_cell_trace(
 ) -> dict[str, Any]:
     """Compact cell coordinate + table snapshot for UI Citation Review Desk highlighting."""
     max_rows = 12
-    # Keep target/actual rows visible even in long tables
-    clipped_rows = rows[:max_rows]
+    # Pin both cited rows. Preserve their original coordinates after clipping.
+    selected = {i for i in (target_row, actual_row) if i is not None and 0 <= i < len(rows)}
+    for i in range(min(max_rows, len(rows))):
+        if len(selected) == max_rows:
+            break
+        selected.add(i)
+    row_indices = sorted(selected)
     target_cell = (
         rows[target_row][target_col]
         if target_row is not None
@@ -279,7 +292,8 @@ def _build_cell_trace(
     return {
         "table_index": table_index,
         "headers": list(headers),
-        "rows": [list(r) for r in clipped_rows],
+        "rows": [list(rows[i]) for i in row_indices],
+        "row_indices": row_indices,
         "total_rows": len(rows),
         "target_row": target_row,
         "target_col": target_col,

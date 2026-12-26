@@ -7,11 +7,12 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from citeflow.evidence_security import redact_pii_for_external_llm
 from citeflow.policy_tools import OPENAI_TOOLS_SCHEMA, execute_registered_tool
-from citeflow.retriever import RetrievedHit
+from citeflow.retriever import RetrievedHit, tokenize_zh_en
 
 
 @dataclass(frozen=True)
@@ -110,8 +111,8 @@ def _extract_json_strict(raw: str) -> tuple[dict[str, Any] | None, str]:
     return obj, ""
 
 
-def _pick_relevant_lines(query: str, text: str, max_lines: int = 3) -> list[str]:
-    """Table-aware extractive snippet selector (preserves full policy clauses without truncating tail numbers)."""
+def _fixed_window_lines(query: str, text: str, max_lines: int = 3) -> list[str]:
+    """Keep the historical v1 control: fixed windows can start or end inside a table row."""
     raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("[")]
     if not raw_lines:
         return [text.strip()[:260]]
@@ -134,6 +135,167 @@ def _pick_relevant_lines(query: str, text: str, max_lines: int = 3) -> list[str]
     limit = 4 if len(table_rows) >= 3 and len(table_rows) <= 6 else max_lines
     chosen = [ln[:260] for _, _, ln in scored[:limit]]
     return chosen or [raw_lines[0][:260]]
+
+
+def _question_terms(query: str) -> set[str]:
+    # A bigram crossing a conjunction between two row labels adds no evidence.
+    words = tokenize_zh_en(re.sub(r"[和与及或的]", " ", query))
+    return {w for w in words if len(w) > 1 and w != "_empty_"}
+
+
+_SLA_BAND = re.compile(
+    r"可用性低于\s*(\d+(?:\.\d+)?)\s*%\s*(?:但不低于\s*(\d+(?:\.\d+)?)\s*%)?\s*[：:]"
+)
+
+
+def _availability_band(query: str, lines: list[str]) -> tuple[str, list[str]]:
+    """For a single observed availability, quote the matching clause with its original bounds."""
+    if "可用性" not in query:
+        return "none", []
+    rates = re.findall(r"(?<![\d.+-])(\d+(?:\.\d+)?)\s*[%％]", query)
+    if len(rates) != 1:
+        return "none", []
+    bands = [(line, m) for line in lines if (m := _SLA_BAND.search(line))]
+    if not bands:
+        return "none", []
+    measured = Decimal(rates[0])
+    matches = [
+        line for line, m in bands
+        if Decimal(m[2] or "0") <= measured < Decimal(m[1])
+    ]
+    if len(matches) == 1:
+        return "exact", matches
+    if len(matches) > 1:
+        return "ambiguous", []
+    # Compliant rate above every penalty bracket: drop penalty rows, keep non-band policy prose if present.
+    non_band = [line for line in lines if not _SLA_BAND.search(line)]
+    return ("fallback_prose", non_band) if non_band else ("ambiguous", [])
+
+
+def _pick_relevant_lines(
+    query: str, text: str, max_lines: int = 3, *, claim_values: set[str] | None = None,
+) -> list[str]:
+    """Prefer relevant data rows over Markdown headings while retaining policy prose."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("[")]
+    band_mode, band_lines = _availability_band(query, lines)
+    if band_mode in ("exact", "ambiguous"):
+        return band_lines
+    if band_mode == "fallback_prose":
+        lines = band_lines
+    terms = _question_terms(query)
+    compact = re.sub(r"\s", "", query.lower())
+    separator = re.compile(r"^\|[\s:| -]+\|$")
+    scored = []
+    table_rows = []
+    named_rows = []
+    header_hits = 0
+    for i, line in enumerate(lines):
+        if separator.match(line):
+            continue
+        words = set(tokenize_zh_en(line))
+        if i + 1 < len(lines) and separator.match(lines[i + 1]):
+            header_hits = len(terms & words)
+            continue
+        score = len(terms & words) + bool(claim_values and claim_values.intersection(words))
+        scored.append((score, line))
+        if line.startswith("|") and line.endswith("|"):
+            table_rows.append((score, line))
+            cells = re.split(r"(?<!\\)\|", line)
+            first_cell = cells[1].replace(r"\|", "|") if len(cells) > 1 else ""
+            label = re.sub(r"[\s*]", "", first_cell.lower())
+            if len(label) >= 2 and label in compact:
+                named_rows.append(line[:260])
+
+    if named_rows:
+        return named_rows[:max_lines]
+    if table_rows and header_hits:
+        best_prose = max((score for score, ln in scored if not ln.startswith("|")), default=0)
+        best_row = max(score for score, _ in table_rows)
+        if best_prose > max(header_hits, best_row):
+            return [ln[:260] for score, ln in scored if score == best_prose][:max_lines]
+        # An amount inside a bracket may not occur literally. Preserve compact tier tables.
+        if not best_row and len(table_rows) <= 4:
+            return [line[:260] for _, line in table_rows]
+        if best_row:
+            scored = table_rows
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    positive = [line[:260] for score, line in scored if score]
+    return positive[:max_lines] or [line[:260] for _, line in scored[:max_lines]]
+
+
+@dataclass
+class _Excerpt:
+    hit: RetrievedHit
+    lines: list[str]
+    matched: set[str]
+    from_tool_source: bool
+    title_matches: int
+    visible_matches: int
+
+
+def _select_evidence(
+    query: str, hits: list[RetrievedHit], tools: list[dict[str, Any]],
+) -> list[tuple[RetrievedHit, list[str]]]:
+    """Select complementary passages only from authorized hits, with at most three citations."""
+    terms = _question_terms(query)
+    sources: dict[str, set[str]] = {}
+    for tool in tools:
+        if tool.get("source_doc"):
+            sources.setdefault(tool["source_doc"], set()).update(
+                str(c["value"]) for c in tool.get("claims", []) if c.get("value") is not None
+            )
+
+    candidates: list[_Excerpt] = []
+    for h in hits:
+        values = sources.get(h.chunk.doc_code)
+        lines = _pick_relevant_lines(query, h.context_text, max_lines=2, claim_values=values)
+        if not lines:
+            continue
+        # A repeated document breadcrumb can make every clause look relevant.
+        body = "\n".join(ln for ln in h.context_text.splitlines() if not ln.lstrip().startswith("["))
+        title = terms.intersection(tokenize_zh_en(h.chunk.section_path.split(" > ")[-1]))
+        matched = terms.intersection(tokenize_zh_en(body))
+        visible = terms.intersection(tokenize_zh_en("\n".join(lines)))
+        if not matched and not title:
+            continue
+        candidates.append(_Excerpt(h, lines, matched or title, values is not None, len(title), len(visible)))
+
+    selected: list[tuple[RetrievedHit, list[str]]] = []
+    covered: set[str] = set()
+
+    def priority(c: _Excerpt) -> tuple:
+        # Only the first selection gets a title boost. Later slots must add evidence.
+        extra = len(c.matched - covered)
+        if not selected:
+            extra += c.title_matches
+        return c.from_tool_source, extra, len(c.matched), c.visible_matches, c.title_matches
+
+    while candidates and len(selected) < 3:
+        best = max(candidates, key=priority)
+        candidates.remove(best)
+        if best.matched <= covered:
+            continue
+        if selected and len(best.matched) == 1 and not best.from_tool_source and not best.title_matches:
+            continue
+        selected.append((best.hit, best.lines))
+        covered.update(best.matched)
+    return selected
+
+
+def _table_heading(text: str, first_line: str) -> str:
+    """Recover the column labels for a chosen row without joining non-contiguous quotes."""
+    if not first_line.startswith("|"):
+        return ""
+    lines = [ln.strip() for ln in text.splitlines()]
+    heading = ""
+    for i, line in enumerate(lines):
+        if line == first_line:
+            return heading
+        if not line.startswith("|"):
+            heading = ""
+        elif i and re.fullmatch(r"\|[\s:| -]+\|", line):
+            heading = lines[i - 1]
+    return ""
 
 
 def build_extractive_result(
@@ -160,20 +322,28 @@ def build_extractive_result(
         elif tout.get("status") == "invalid_args":
             decision = "clarify"
             clarify_fields.extend(tout.get("invalid_fields") or [])
-        elif tout.get("status") == "unsupported" and "海外" in str(tout.get("reason", "")):
+        elif tout.get("status") == "unsupported" and tout.get("tool") == "calc_travel_reimbursement":
             decision = "abstain"
 
     evidence_bullets: list[str] = []
-    for h in hits[:3]:
-        picked = _pick_relevant_lines(query, h.context_text, max_lines=2)
-        quote = picked[0]
+    fixed_windows = bool(hits) and all(h.chunk.strategy == "fixed_naive" for h in hits)
+    if fixed_windows:
+        selected = [(h, _fixed_window_lines(query, h.context_text, max_lines=2)) for h in hits[:3]]
+    else:
+        selected = _select_evidence(query, hits, tool_outputs)
+    for h, picked in selected:
+        # Adjacent table rows may jointly answer a comparison. Never splice disconnected quotes.
+        pair = "\n".join(picked)
+        quote = pair if not fixed_windows and len(pair) <= 260 and pair in h.context_text else picked[0]
         citations.append({
             "chunk_id": h.chunk.chunk_id,
             "doc_name": h.chunk.doc_name,
             "quote": quote,
         })
         loc = h.chunk.to_citation_meta()["location_label"]
-        evidence_bullets.append(f"- 依据《{loc}》：{' ； '.join(picked)}")
+        header = "" if fixed_windows else _table_heading(h.context_text, picked[0])
+        excerpt = " ； ".join([header, *picked] if header else picked)
+        evidence_bullets.append(f"- 依据《{loc}》：{excerpt}")
 
     parts: list[str] = []
     if tool_outputs:
@@ -185,7 +355,7 @@ def build_extractive_result(
     parts.extend(evidence_bullets)
     answer = "\n".join(parts)
 
-    approx_pt = sum(len(h.context_text) for h in hits[:3]) // 2 + len(query)
+    approx_pt = sum(len(h.context_text) for h, _ in selected) // 2 + len(query)
     approx_ct = len(answer) // 2
     return LLMGenerationResult(
         answer=answer,

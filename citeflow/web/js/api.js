@@ -53,8 +53,9 @@ export async function streamQuerySSE(bodyPayload, handlers = {}) {
       const payload = JSON.parse(dataMatch[1]);
       if (ev === "start" && handlers.onStart) handlers.onStart(payload);
       else if (ev === "step" && handlers.onStep) handlers.onStep(payload);
-      else if (ev === "result" && handlers.onResult) handlers.onResult(payload);
-      else if (ev === "error" && handlers.onError) handlers.onError(payload);
+      else if (ev === "result") return handlers.onResult?.(payload);
+      else if (ev === "error") return handlers.onError?.(payload);
     }
   }
+  throw new Error("连接提前结束，请重新核验。");
 }

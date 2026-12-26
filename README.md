@@ -32,6 +32,28 @@
 
 ---
 
+## 本地候选版的核验路径
+
+### 报价沙盘和调价复核
+
+打开「报价沙盘」，将 70 和 90 QPS 分别留作对照。指定合同年数、是否实施和需要挂载的连接器数，比较能满足这些条件的版本。「费用最低」只在当前可用的版本中比较合同总额。低于自带额度的目标不会抵扣软件费。三年折扣只用于软件，扩容按每年维持同一容量计算。
+
+系统使用 `/api/system` 当前可见的报价参数。试算不写入报价表，不创建审批或成交记录。本次打开期间可留存四笔方案，重新打开沙盘或切换凭据后清空。开发环境下，先在「问答核验」完成一次企业版扩容报价，再进入沙盘即可查看对应核验记录。
+
+`GET /api/quote-history` 只读返回当前租户已通过核验、可独立复算的企业版年度扩容费。需要能读取报价表，启用认证时还需管理员权限。`rows` 仅包含核验编号、时间、包数、历史包价和扩容年费。`skipped` 统计无法核对的相关记录。改价分析只改变假设包价，点击记录查看原算式，可导出筛选结果。历史记录可能含重复试算，不等于客户订单。
+
+### 问答与条件核验
+
+在「问答核验」选择「离线」和「核验」，点「扩容报价」。演示资料中企业专享版含 50 QPS，每增加 10 QPS 收取 15,000 元年费，不足整包按整包购买。
+
+1. 从 70 切到 71 QPS。工作台重新请求后端，新增年费从 30,000 元变为 45,000 元。再切到 80 QPS，费用保持不变。
+2. 点核验项查看原表相应的版本行、并发列和扩容单价。长表快照的 `cell_trace.row_indices` 映射到原始数据行（从 0 开始），旧快照缺少此字段时沿用顺序行号。
+3. 删除问题中的版本名，系统先追问版本。选择「差旅补助」，对比 4 个自然日中统一安排用餐 1 天和 0 天的金额。
+
+本地回归选用词项模拟检索和离线抽取式回答。评测分别核对预期决策、必要文档的实际引用、工具状态和答复内容。`python -m unittest discover -s tests -v` 运行单测，安装 Playwright 和 Edge 后可另跑 `python tests/check_eval_switch.py` 检查评测切换和失败恢复。下文 v3.0 发布战报保留当时口径。
+
+安装 Node.js 后可在工程根运行 `python -B -X utf8 tests/check_quote_math.py`，对照沙盘和 Python 计价工具，另查不同历史单价、无效金额和输入边界。
+
 ## 为什么需要 CiteFlow
 
 传统 RAG 在企业严肃业务中最容易“看起来有引用、实际上算错账”。CiteFlow v3.0 针对四个高频生产翻车点做了端到端工程拦截：
@@ -47,31 +69,38 @@
 
 ## 实时控制台一览
 
-零构建原生 ES Modules 五视图工作台（`citeflow/web/`，无 Node.js / 无打包器 / 移动端 390px 全视图 `0px` 横向溢出）：
+零构建原生 ES Modules 六视图工作台（`citeflow/web/`，无 Node.js / 无打包器 / 移动端 390px 全视图 `0px` 横向溢出）：
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/v3-workbench-review.png" alt="决策台与引用复核台" width="100%" />
+      <img src="docs/v3-workbench-review.png" alt="问答核验与引用复核台" width="100%" />
       <br />
-      <strong>1. 决策台与引用复核台</strong>：实时 SSE 五阶段进度条、四段耗时条、原文档表格绿/红单元格坐标高亮、知识污染隔离与行内 HITL 提交。
+      <strong>1. 问答核验与引用复核台</strong>：受控核算收据与阶梯差额对照、原文档表格绿/红单元格坐标高亮、知识污染隔离与行内 HITL 复核提交。
     </td>
     <td width="50%" valign="top">
-      <img src="docs/v3-docs-manager.png" alt="知识库文档管理与跨版本 Diff" width="100%" />
+      <img src="docs/v3-quotes-sandbox.png" alt="报价沙盘与调价影响复核" width="100%" />
       <br />
-      <strong>2. 文档生命周期与版本 Diff 告警</strong>：支持 PDF / DOCX / XLSX / CSV / MD / TXT 热入库，同名自动递增版本并对比条款与受影响规则。
+      <strong>2. 报价沙盘与调价影响复核</strong>：SVG 阶梯计费可视化、同需求三版本横向比价、四笔方案对照与只读历史扩容单价重算/CSV 导出。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/v3-policies.png" alt="声明式规则包与 DriftRadar 互连" width="100%" />
+      <img src="docs/v3-docs-manager.png" alt="知识库文档管理与跨版本 Diff" width="100%" />
       <br />
-      <strong>3. 声明式规则与不变量演练</strong>：热导入 <code>DriftRadar invariants.v1.json</code>，零代码实现阈值合规核验与缺参自动追问。
+      <strong>3. 文档生命周期与版本 Diff 告警</strong>：支持 PDF / DOCX / XLSX / CSV / MD / TXT 热入库，同名自动递增版本并对比条款与受影响规则。
     </td>
     <td width="50%" valign="top">
+      <img src="docs/v3-policies.png" alt="业务规则与 DriftRadar 不变量演练" width="100%" />
+      <br />
+      <strong>4. 业务规则与不变量演练</strong>：热导入 <code>DriftRadar invariants.v1.json</code>，零代码实现阈值合规核验与缺参自动追问。
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
       <img src="docs/v3-eval-holdout.png" alt="双评测集零污染战报" width="100%" />
       <br />
-      <strong>4. 双评测战报与 ContextMRI 导出</strong>：开发集与未见留出集同屏切换，轨迹一键导出脱敏 JSONL 直通 ContextMRI 深度诊断。
+      <strong>5. 双评测战报与 ContextMRI 导出</strong>：开发集与未见留出集同屏切换（防竞态乱序与错误恢复），轨迹一键导出脱敏 JSONL 直通 ContextMRI 深度诊断。
     </td>
   </tr>
 </table>
@@ -169,7 +198,7 @@ citeflow diff <doc_id> --from-version 1 --to-version 2  # 对比文档版本变�
 citeflow mcp                                            # 启动 6 工具原生 MCP stdio 服务端
 ```
 
-Windows 用户也可直接运行 `.\run_demo.cmd`。运行全量 **51 项单元测试、对抗与红队回归**（无需 GPU）：
+Windows 用户也可直接运行 `.\run_demo.cmd`。运行全量单元测试、对抗与红队回归（无需 GPU）：
 
 ```bash
 python -m unittest discover -s tests -v
